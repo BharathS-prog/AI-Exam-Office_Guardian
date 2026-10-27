@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Active Proctoring Session | AI Guardian</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/dashboard.css">
+  <style>
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      background: radial-gradient(circle at 50% 30%, #131c31 0%, #080c16 80%);
+    }
+    .session-card {
+      width: 100%;
+      max-width: 480px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 36px 32px;
+      box-shadow: var(--shadow-md);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+
+<div class="session-card">
+  <div style="display:inline-flex; align-items:center; gap:8px; background:var(--success-bg); border:1px solid rgba(16,185,129,0.3); padding:6px 14px; border-radius:var(--radius-full); margin-bottom:20px;">
+    <span class="pulse-dot"></span>
+    <span style="color:var(--success); font-weight:700; font-size:12px; letter-spacing:0.5px;">GUARDIAN TELEMETRY ACTIVE</span>
+  </div>
+
+  <h2 style="font-size:22px; font-weight:800; color:var(--text-main); margin-bottom:8px;" id="user-display">
+    Welcome Candidate
+  </h2>
+  <p style="font-size:13px; color:var(--text-muted); line-height:1.6; margin-bottom:24px;">
+    The AI Exam &amp; Office Guardian is currently monitoring this session for activity consistency and device interactions. You may proceed with your assessment or workplace tasks.
+  </p>
+
+  <div style="display:flex; gap:10px; justify-content:center;">
+    <a href="/exam" class="btn btn-primary">
+      Open Assessment Portal &rarr;
+    </a>
+    <button class="btn btn-secondary" onclick="logout()">
+      Sign Out
+    </button>
+  </div>
+
+  <div style="margin-top:28px; padding-top:16px; border-top:1px solid var(--border-subtle); font-size:11px; color:var(--text-dim);">
+    Session ID: <strong id="sessionDisplay" style="color:var(--accent-cyan);">DEMO_SESSION</strong>
+  </div>
+</div>
+
+<script>
+  const sid = localStorage.getItem('current_student_id');
+  const name = localStorage.getItem('current_student_name');
+
+  window.onload = () => {
+    if (!sid) {
+      window.location.href = '/login';
+    } else {
+      document.getElementById('user-display').innerText = `Hello, ${name || sid}`;
+      document.getElementById('sessionDisplay').innerText = `STU_${sid}`;
+    }
+  };
+
+  function logout() {
+    localStorage.clear();
+    window.location.href = '/login';
+  }
+</script>
+
+</body>
+</html>

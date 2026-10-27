@@ -1,0 +1,9 @@
+flask
+flask-socketio
+flask-cors
+sqlalchemy
+ultralytics
+opencv-python
+requests
+fpdf
+waitress

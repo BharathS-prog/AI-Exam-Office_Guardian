@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Candidate Portal Login | AI Exam Guardian</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/dashboard.css">
+  <style>
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      background: radial-gradient(circle at 50% 30%, #131c31 0%, #080c16 80%);
+    }
+    .auth-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 36px 32px;
+      box-shadow: var(--shadow-md);
+      text-align: center;
+    }
+    .auth-input {
+      width: 100%;
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-main);
+      padding: 12px 16px;
+      border-radius: var(--radius-sm);
+      margin-bottom: 14px;
+      font-size: 14px;
+    }
+    .auth-input:focus {
+      outline: none;
+      border-color: var(--accent-cyan);
+    }
+  </style>
+</head>
+<body>
+
+<div class="auth-card">
+  <div style="width: 48px; height: 48px; background: linear-gradient(135deg, var(--accent-cyan), var(--accent-blue)); border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: center; margin: 0 auto 16px; color: #080c16;">
+    <svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+  </div>
+
+  <h2 style="font-size: 20px; font-weight: 800; color: var(--text-main); margin-bottom: 6px;">Guardian Candidate Portal</h2>
+  <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 24px;">Sign in with your assigned Student or Employee ID</p>
+
+  <form id="loginForm" onsubmit="event.preventDefault(); handleLogin();">
+    <input type="text" id="sid" class="auth-input" placeholder="User ID (e.g. 001)" required autocomplete="username">
+    <input type="password" id="pwd" class="auth-input" placeholder="Password (default: 1234)" required autocomplete="current-password">
+    <button type="submit" class="btn btn-primary" style="width: 100%; height: 44px; justify-content: center; font-size: 14px; margin-top: 6px;">
+      Authenticate &amp; Start Session
+    </button>
+  </form>
+
+  <div id="loginError" style="display: none; color: var(--danger); font-size: 12px; margin-top: 14px; background: var(--danger-bg); padding: 8px; border-radius: var(--radius-sm);"></div>
+
+  <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border-subtle); font-size: 11px; color: var(--text-dim);">
+    Protected by AI Exam &amp; Office Guardian System
+  </div>
+</div>
+
+<script>
+  async function handleLogin() {
+    const errorBox = document.getElementById('loginError');
+    errorBox.style.display = 'none';
+
+    const userId = document.getElementById('sid').value.trim();
+    const password = document.getElementById('pwd').value;
+
+    try {
+      const res = await fetch('/api/login', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ user_id: userId, password: password })
+      });
+      const data = await res.json();
+      if (data.success) {
+        localStorage.setItem('current_student_id', data.student_id);
+        localStorage.setItem('current_student_name', data.name);
+        window.location.href = '/session';
+      } else {
+        errorBox.textContent = data.message || 'Authentication failed.';
+        errorBox.style.display = 'block';
+      }
+    } catch (e) {
+      errorBox.textContent = 'Network communication error.';
+      errorBox.style.display = 'block';
+    }
+  }
+</script>
+
+</body>
+</html>

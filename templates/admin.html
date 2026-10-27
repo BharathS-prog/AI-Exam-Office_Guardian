@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Faculty &amp; User Management | AI Exam Guardian</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/dashboard.css">
+  <style>
+    body { display: block; padding: 30px 20px; }
+    .admin-card {
+      max-width: 900px;
+      margin: 0 auto;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 30px;
+      box-shadow: var(--shadow-md);
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      background: var(--bg-card);
+      padding: 20px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      margin-bottom: 24px;
+    }
+    .input-field {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-main);
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      width: 100%;
+    }
+    .input-field:focus {
+      outline: none;
+      border-color: var(--accent-cyan);
+    }
+  </style>
+</head>
+<body>
+
+<div class="admin-card">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 20px; border-bottom: 1px solid var(--border-subtle); padding-bottom: 16px;">
+    <div>
+      <h2 style="font-size: 22px; font-weight: 800; color: var(--text-main);">Faculty &amp; User Registry</h2>
+      <p style="color: var(--text-muted); font-size: 13px;">Manage student candidates, proctors, and authorized credentials.</p>
+    </div>
+    <a href="/" class="btn btn-secondary btn-sm">&larr; Return to Dashboard</a>
+  </div>
+
+  <!-- Add User Form -->
+  <form id="addUserForm" class="form-grid" onsubmit="event.preventDefault(); addUser();">
+    <div>
+      <label style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">User ID</label>
+      <input type="text" id="new_id" class="input-field" placeholder="e.g. stu_102" required>
+    </div>
+    <div>
+      <label style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">Candidate Name</label>
+      <input type="text" id="new_name" class="input-field" placeholder="Full Name" required>
+    </div>
+    <div>
+      <label style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">Role</label>
+      <select id="new_role" class="input-field" style="cursor: pointer;">
+        <option value="Student">Student Candidate</option>
+        <option value="Faculty">Proctor / Faculty</option>
+        <option value="Employee">Employee</option>
+      </select>
+    </div>
+    <div>
+      <label style="font-size: 11px; color: var(--text-muted); text-transform: uppercase;">Password</label>
+      <input type="password" id="new_pwd" class="input-field" placeholder="Password" required>
+    </div>
+    <div style="display: flex; align-items: flex-end;">
+      <button type="submit" class="btn btn-primary" style="width: 100%; height: 40px; justify-content: center;">
+        + Enroll User
+      </button>
+    </div>
+  </form>
+
+  <!-- Users List Table -->
+  <div class="table-responsive">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>User ID</th>
+          <th>Name</th>
+          <th>Role</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody id="user-table-body">
+        <tr><td colspan="4" style="text-align: center; color: var(--text-dim); padding: 24px;">Loading users...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+  window.onload = fetchUsers;
+
+  async function fetchUsers() {
+    try {
+      const res = await fetch('/api/users');
+      const users = await res.json();
+      const tbody = document.getElementById('user-table-body');
+      tbody.innerHTML = '';
+
+      if (!users.length) {
+        tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-dim); padding:20px;">No registered users found.</td></tr>';
+        return;
+      }
+
+      users.forEach(u => {
+        tbody.innerHTML += `
+          <tr>
+            <td style="font-weight: 700; color: var(--accent-cyan);">${escapeHtml(u.user_id)}</td>
+            <td><strong>${escapeHtml(u.name)}</strong></td>
+            <td>
+              <span class="status-pill ${u.role === 'Faculty' ? 'online' : ''}" style="font-size:11px;">
+                ${escapeHtml(u.role)}
+              </span>
+            </td>
+            <td>
+              <button class="btn btn-danger btn-sm" onclick="deleteUser('${escapeHtml(u.user_id)}')">
+                Delete
+              </button>
+            </td>
+          </tr>
+        `;
+      });
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  async function addUser() {
+    const payload = {
+      user_id: document.getElementById('new_id').value.trim(),
+      name: document.getElementById('new_name').value.trim(),
+      role: document.getElementById('new_role').value,
+      password: document.getElementById('new_pwd').value
+    };
+
+    const res = await fetch('/api/add_user', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (data.success) {
+      document.getElementById('addUserForm').reset();
+      fetchUsers();
+    } else {
+      alert(data.message || 'Error adding user');
+    }
+  }
+
+  async function deleteUser(uid) {
+    if (!confirm(`Confirm deletion of user ${uid}?`)) return;
+    const res = await fetch(`/api/delete_user/${encodeURIComponent(uid)}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (data.success) {
+      fetchUsers();
+    } else {
+      alert(data.message || 'Error deleting user');
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+</script>
+
+</body>
+</html>

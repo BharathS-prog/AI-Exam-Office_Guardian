@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Assessment Portal | AI Guardian</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/dashboard.css">
+  <style>
+    body { display:block; padding:30px 20px; }
+    .exam-container {
+      max-width: 800px;
+      margin: 0 auto;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 36px 32px;
+      box-shadow: var(--shadow-md);
+    }
+    .question-box {
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    textarea {
+      width: 100%;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-main);
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      font-family: inherit;
+      font-size: 13px;
+      margin-top: 10px;
+      resize: vertical;
+    }
+    textarea:focus {
+      outline: none;
+      border-color: var(--accent-cyan);
+    }
+  </style>
+</head>
+<body>
+
+<div class="exam-container">
+  <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border-subtle); padding-bottom:18px; margin-bottom:24px;">
+    <div>
+      <h2 style="font-size:22px; font-weight:800; color:var(--text-main);">Module Assessment</h2>
+      <p style="color:var(--text-muted); font-size:13px;" id="student-display">Candidate: Authenticating...</p>
+    </div>
+    <div class="status-pill online">
+      <span class="pulse-dot"></span>
+      PROCTOR ACTIVE
+    </div>
+  </div>
+
+  <div class="question-box">
+    <h3 style="font-size:15px; font-weight:700; color:var(--accent-cyan); margin-bottom:6px;">Question 1: Computer Vision in Integrity Monitoring</h3>
+    <p style="font-size:13px; color:var(--text-muted);">Explain how multi-frame temporal consistency checks reduce false-positive phone detections in AI proctoring systems.</p>
+    <textarea id="q1" rows="4" placeholder="Type your response here..."></textarea>
+  </div>
+
+  <div class="question-box">
+    <h3 style="font-size:15px; font-weight:700; color:var(--accent-cyan); margin-bottom:6px;">Question 2: Real-Time Edge Processing</h3>
+    <p style="font-size:13px; color:var(--text-muted);">Why is it advantageous to decouple camera video capture from network API transmission in OpenCV applications?</p>
+    <textarea id="q2" rows="4" placeholder="Type your response here..."></textarea>
+  </div>
+
+  <div style="display:flex; justify-content:flex-end; gap:12px; margin-top:24px;">
+    <button class="btn btn-primary" onclick="submitExam()">
+      Submit Assessment &rarr;
+    </button>
+  </div>
+</div>
+
+<script>
+  const sid = localStorage.getItem('current_student_id') || '001';
+  const name = localStorage.getItem('current_student_name') || 'Candidate';
+
+  window.onload = () => {
+    document.getElementById('student-display').innerText = `Candidate: ${name} (ID: ${sid})`;
+  };
+
+  async function submitExam() {
+    const q1 = document.getElementById('q1').value.trim();
+    const q2 = document.getElementById('q2').value.trim();
+
+    if (!q1 && !q2) {
+      alert("Please provide an answer before submitting.");
+      return;
+    }
+
+    try {
+      const res = await fetch('/api/submit_exam', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          student_id: sid,
+          session_id: 'EXAM_' + sid,
+          answers: { q1: q1, q2: q2 }
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        alert("Assessment successfully submitted to Guardian server!");
+        window.location.href = '/session';
+      } else {
+        alert(data.message || 'Submission failed');
+      }
+    } catch (e) {
+      alert("Network error submitting assessment.");
+    }
+  }
+</script>
+
+</body>
+</html>

@@ -1,0 +1,123 @@
+import requests
+import base64
+import time
+
+SERVER_URL = "http://127.0.0.1:5000"
+
+def run_e2e():
+    print("==================================================")
+    print("   AI EXAM & OFFICE GUARDIAN - E2E LIVE TEST")
+    print("==================================================")
+
+    # 1. Health Probe
+    resp = requests.get(f"{SERVER_URL}/health", timeout=3)
+    assert resp.status_code == 200, f"Health probe failed: {resp.status_code}"
+    print("[PASS] 1. Live GET /health:", resp.json()["status"])
+
+    # 2. Main Dashboard & Assets
+    resp = requests.get(f"{SERVER_URL}/", timeout=3)
+    assert resp.status_code == 200 and "AI Guardian" in resp.text
+    print("[PASS] 2. Live GET / (Main Dashboard rendered)")
+
+    resp = requests.get(f"{SERVER_URL}/static/css/dashboard.css", timeout=3)
+    assert resp.status_code == 200 and "app-container" in resp.text
+    print("[PASS] 3. Live GET /static/css/dashboard.css (CSS served)")
+
+    resp = requests.get(f"{SERVER_URL}/static/js/dashboard.js", timeout=3)
+    assert resp.status_code == 200 and "fetchDashboardData" in resp.text
+    print("[PASS] 4. Live GET /static/js/dashboard.js (JS served)")
+
+    # 3. State update from camera pipeline
+    state_payload = {
+        "session_id": "LIVE_DEMO",
+        "timestamp": "2026-10-25T22:45:00",
+        "people_count": 1,
+        "people": [
+            {
+                "user_id": "Person_1",
+                "track_id": 4,
+                "status": "MONITORING - NO PHONE DETECTED",
+                "score": 10,
+                "phone_confirmed": False,
+                "phone_candidate": False,
+                "person_confidence": 0.89
+            }
+        ]
+    }
+    resp = requests.post(f"{SERVER_URL}/api/state", json=state_payload, timeout=3)
+    assert resp.status_code == 200 and resp.json()["ok"] is True
+    print("[PASS] 5. Live POST /api/state accepted")
+
+    resp = requests.get(f"{SERVER_URL}/api/state?session_id=LIVE_DEMO", timeout=3)
+    assert resp.status_code == 200 and resp.json()["people_count"] == 1
+    print("[PASS] 6. Live GET /api/state returned active state")
+
+    # 4. Review Event with Evidence Screenshot
+    # Create a small valid JPEG byte payload
+    dummy_jpg = (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00"
+        b"\xff\xdb\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t"
+        b"\x08\n\x0c\x14\r\x0c\x0b\x0b\x0c\x19\x12\x13\x0f\x14\x1d\x1a"
+        b"\x1f\x1e\x1d\x1a\x1c\x1c $.' \",#\x1c\x1c(7),01444\x1f'9=82<.342"
+        b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+        b"\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00"
+        b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b"
+        b"\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xbf\x00\xff\xd9"
+    )
+    b64_str = "data:image/jpeg;base64," + base64.b64encode(dummy_jpg).decode("utf-8")
+    
+    violation_payload = {
+        "session_id": "LIVE_DEMO",
+        "user_id": "Person_1",
+        "violation_type": "PHONE OBSERVED - REVIEW",
+        "score": 45,
+        "screenshot": b64_str,
+        "timestamp": "2026-10-25T22:45:10"
+    }
+    resp = requests.post(f"{SERVER_URL}/api/violation", json=violation_payload, timeout=3)
+    assert resp.status_code == 201
+    v_data = resp.json()
+    assert v_data["ok"] is True
+    evidence_path = v_data["evidence_path"]
+    print(f"[PASS] 7. Live POST /api/violation created event #{v_data['id']} (evidence: {evidence_path})")
+
+    # 5. Retrieve Violations
+    resp = requests.get(f"{SERVER_URL}/api/violations?session_id=LIVE_DEMO", timeout=3)
+    assert resp.status_code == 200
+    v_list = resp.json()
+    assert len(v_list) >= 1
+    evidence_url = v_list[0]["evidence_url"]
+    print(f"[PASS] 8. Live GET /api/violations returned {len(v_list)} records")
+
+    # 6. Fetch Evidence Image from server
+    if evidence_url:
+        resp = requests.get(f"{SERVER_URL}{evidence_url}", timeout=3)
+        assert resp.status_code == 200, f"Failed to serve evidence: {resp.status_code}"
+        assert resp.headers.get("Content-Type", "").startswith("image/jpeg")
+        print(f"[PASS] 9. Live GET {evidence_url} served {len(resp.content)} bytes of image/jpeg")
+
+    # 7. Summary Stats
+    resp = requests.get(f"{SERVER_URL}/api/stats?session_id=LIVE_DEMO", timeout=3)
+    assert resp.status_code == 200
+    stats = resp.json()
+    assert stats["total_review_events"] >= 1
+    assert stats["people_currently_detected"] == 1
+    print("[PASS] 10. Live GET /api/stats verified")
+
+    # 8. Portal Pages
+    for route in ["/admin", "/login", "/session", "/exam"]:
+        resp = requests.get(f"{SERVER_URL}{route}", timeout=3)
+        assert resp.status_code == 200
+        print(f"[PASS] 11. Live GET {route} returned 200 OK")
+
+    # 9. Downloadable Audit PDF Report
+    resp = requests.get(f"{SERVER_URL}/api/report/LIVE_DEMO/pdf", timeout=4)
+    assert resp.status_code == 200
+    assert resp.headers.get("Content-Type") == "application/pdf"
+    assert resp.content.startswith(b"%PDF")
+    print(f"[PASS] 12. Live GET /api/report/LIVE_DEMO/pdf served {len(resp.content)} bytes of audit PDF")
+
+    print("\n[SUCCESS] ALL END-TO-END NETWORK INTEGRATION TESTS PASSED!")
+
+if __name__ == "__main__":
+    run_e2e()
