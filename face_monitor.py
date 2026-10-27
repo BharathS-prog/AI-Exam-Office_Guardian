@@ -91,17 +91,32 @@ def phone_near_person(phone_box, person_box):
 class GuardianMonitor:
     def __init__(self, session_id="DEMO_SESSION", server_url=DEFAULT_SERVER_URL,
                  camera_index=DEFAULT_CAMERA_INDEX, model_path=DEFAULT_MODEL_PATH,
-                 headless=False, test_frames=0):
+                 headless=False, test_frames=0, enable_head_pose=True):
         self.session_id = str(session_id).strip().upper() or "DEMO_SESSION"
         self.server_url = server_url.rstrip("/")
         self.camera_index = camera_index
         self.model_path = model_path
         self.headless = headless
         self.test_frames = test_frames
+        self.enable_head_pose = enable_head_pose
 
         self.person_states = {}
         self.tracker_to_person = {}
         self.next_person_number = 1
+
+        # OpenCV Cascades for Head Pose & Orientation Analysis
+        self.face_cascade = None
+        self.profile_cascade = None
+        if self.enable_head_pose:
+            try:
+                fc = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+                pc = cv2.data.haarcascades + 'haarcascade_profileface.xml'
+                if os.path.isfile(fc) and os.path.isfile(pc):
+                    self.face_cascade = cv2.CascadeClassifier(fc)
+                    self.profile_cascade = cv2.CascadeClassifier(pc)
+                    logger.info("Facial orientation and head-pose cascades loaded.")
+            except Exception as exc:
+                logger.warning("Could not load facial orientation cascades: %s", exc)
 
         self.network_queue = queue.Queue(maxsize=30)
         self.stop_network_worker = threading.Event()
@@ -211,6 +226,9 @@ class GuardianMonitor:
                 "phone_history": deque(maxlen=PHONE_HISTORY_SIZE),
                 "phone_active": False,
                 "phone_clear_frames": 0,
+                "head_pose": "FORWARD",
+                "away_start_time": None,
+                "away_duration": 0.0,
                 "score": 0.0,
                 "score_time": now,
                 "last_event_time": 0.0,
@@ -339,6 +357,7 @@ class GuardianMonitor:
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 165, 255), 2, cv2.LINE_AA)
 
                 current_people = []
+                gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if (self.enable_head_pose and self.face_cascade) else None
 
                 for track_id, person_conf, person_box in person_detections:
                     user_id = self.get_person_key(track_id, person_box, now)
@@ -350,6 +369,7 @@ class GuardianMonitor:
                     state["score_time"] = now
                     state["last_seen"] = now
 
+                    # 1. Phone proximity check
                     phone_candidate = any(
                         phone_near_person(ph_box, person_box)
                         for _, ph_box in phone_detections
@@ -362,7 +382,7 @@ class GuardianMonitor:
                     else:
                         state["phone_clear_frames"] += 1
 
-                    # Trigger candidate event after temporal consistency checks
+                    # Trigger candidate phone event after temporal consistency checks (3/8 hits)
                     if hits >= PHONE_HITS_REQUIRED and not state["phone_active"]:
                         state["phone_active"] = True
                         if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
@@ -375,15 +395,61 @@ class GuardianMonitor:
                         state["phone_active"] = False
                         state["phone_history"].clear()
 
+                    # 2. Facial Orientation & Head-Pose Analysis
+                    pose = "FORWARD"
+                    if self.enable_head_pose and self.face_cascade and gray_frame is not None:
+                        px1, py1, px2, py2 = person_box
+                        head_h = max(25, int((py2 - py1) * 0.42))
+                        head_roi = gray_frame[py1 : py1 + head_h, px1 : px2]
+                        if head_roi.shape[0] >= 30 and head_roi.shape[1] >= 30:
+                            front_faces = self.face_cascade.detectMultiScale(
+                                head_roi, scaleFactor=1.15, minNeighbors=3, minSize=(25, 25)
+                            )
+                            if len(front_faces) > 0:
+                                pose = "FORWARD"
+                                state["away_start_time"] = None
+                                state["away_duration"] = 0.0
+                            elif self.profile_cascade:
+                                prof_faces = self.profile_cascade.detectMultiScale(
+                                    head_roi, scaleFactor=1.15, minNeighbors=3, minSize=(25, 25)
+                                )
+                                prof_faces_flip = self.profile_cascade.detectMultiScale(
+                                    cv2.flip(head_roi, 1), scaleFactor=1.15, minNeighbors=3, minSize=(25, 25)
+                                )
+                                if len(prof_faces) > 0 or len(prof_faces_flip) > 0:
+                                    pose = "LOOKING ASIDE"
+                                    if state["away_start_time"] is None:
+                                        state["away_start_time"] = now
+                                    state["away_duration"] = now - state["away_start_time"]
+                                else:
+                                    pose = "OCCLUDED"
+                                    state["away_start_time"] = None
+                                    state["away_duration"] = 0.0
+
+                    state["head_pose"] = pose
+
+                    # Temporal check: persistent head turning away for >= 3.0 seconds
+                    if state.get("away_duration", 0.0) >= 3.0:
+                        if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
+                            state["score"] = min(100.0, state["score"] + 20.0)
+                            state["last_event_time"] = now
+                            self.send_event(user_id, "PERSISTENT HEAD TURN - REVIEW", state["score"], frame.copy())
+                            logger.info("Triggered head turn event for %s (away duration: %.1fs)", user_id, state["away_duration"])
+
                     # Determine status and label color
                     if state["phone_active"]:
                         status, color = "PHONE OBSERVED - REVIEW", (0, 0, 255)
+                    elif state.get("away_duration", 0.0) >= 3.0:
+                        status, color = "PERSISTENT HEAD TURN - REVIEW", (0, 140, 255)
+                    elif state.get("away_duration", 0.0) >= 1.0:
+                        status, color = "HEAD TURNED / ASIDE", (0, 200, 255)
                     elif phone_candidate or hits > 0:
                         status, color = "CHECKING OBJECT", (0, 165, 255)
                     elif phone_detections:
                         status, color = "OBJECT DETECTED - REVIEW", (255, 180, 0)
                     else:
-                        status, color = "MONITORING - NO PHONE DETECTED", (180, 180, 180)
+                        status = "MONITORING - ATTENTIVE" if pose == "FORWARD" else f"MONITORING - {pose}"
+                        color = (180, 180, 180) if pose == "FORWARD" else (0, 220, 255)
 
                     state["status"] = status
                     bx1, by1, bx2, by2 = person_box
@@ -399,6 +465,8 @@ class GuardianMonitor:
                         "score": round(state["score"]),
                         "phone_confirmed": bool(state["phone_active"]),
                         "phone_candidate": bool(phone_candidate),
+                        "head_pose": pose,
+                        "away_duration": round(state.get("away_duration", 0.0), 1),
                         "person_confidence": round(person_conf, 3)
                     })
 
@@ -462,6 +530,7 @@ def parse_args():
     parser.add_argument("--model", "-m", default=DEFAULT_MODEL_PATH, help="Path to YOLO weights (.pt)")
     parser.add_argument("--headless", action="store_true", help="Run without opening GUI preview window")
     parser.add_argument("--test-frames", type=int, default=0, help="Run for N frames and exit (for testing)")
+    parser.add_argument("--no-head-pose", action="store_true", help="Disable facial orientation / head-pose checking")
     return parser.parse_args()
 
 
@@ -484,6 +553,7 @@ if __name__ == "__main__":
         camera_index=args.camera,
         model_path=args.model,
         headless=args.headless,
-        test_frames=args.test_frames
+        test_frames=args.test_frames,
+        enable_head_pose=not args.no_head_pose
     )
     monitor.run()
