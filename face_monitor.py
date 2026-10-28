@@ -23,6 +23,7 @@ if VENV_PYTHON.is_file() and sys.executable.lower() != str(VENV_PYTHON).lower():
         sys.exit(subprocess.call(cmd))
 
 import cv2
+import numpy as np
 import requests
 
 # ---------------------------------------------------------------------------
@@ -30,23 +31,38 @@ import requests
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_SERVER_URL = os.environ.get("GUARDIAN_SERVER", "http://127.0.0.1:5000")
-DEFAULT_MODEL_PATH = str(BASE_DIR / "yolov8n.pt")
+# Prefer yolov8s.pt (higher mAP and object discrimination) if present, fallback to yolov8n.pt
+DEFAULT_MODEL_PATH = str(BASE_DIR / "yolov8s.pt") if (BASE_DIR / "yolov8s.pt").is_file() else str(BASE_DIR / "yolov8n.pt")
 DEFAULT_CAMERA_INDEX = int(os.environ.get("GUARDIAN_CAMERA", 0))
 
 # COCO Model Class IDs
 PERSON_CLASS = 0
+LAPTOP_CLASS = 63
+MOUSE_CLASS = 64
+REMOTE_CLASS = 65
+KEYBOARD_CLASS = 66
 PHONE_CLASS = 67
+BOOK_CLASS = 73
+
+DESK_ITEM_CLASSES = {
+    MOUSE_CLASS: "MOUSE",
+    REMOTE_CLASS: "REMOTE",
+    KEYBOARD_CLASS: "KEYBOARD",
+    LAPTOP_CLASS: "LAPTOP",
+    BOOK_CLASS: "BOOK/NOTEBOOK"
+}
+TARGET_CLASSES = [PERSON_CLASS, PHONE_CLASS, MOUSE_CLASS, REMOTE_CLASS, KEYBOARD_CLASS, LAPTOP_CLASS, BOOK_CLASS]
 
 # Detection & Verification Thresholds
 PERSON_CONFIDENCE = 0.40
-PHONE_CONFIDENCE = 0.50
+PHONE_CONFIDENCE = 0.60
 INFERENCE_SIZE = 640
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
 # Temporal Consistency Parameters
 PHONE_HISTORY_SIZE = 10
-PHONE_HITS_REQUIRED = 4
+PHONE_HITS_REQUIRED = 5
 PHONE_CLEAR_FRAMES = 15
 
 PERSON_MEMORY_SECONDS = 3.0
@@ -100,10 +116,21 @@ def phone_near_person(phone_box, person_box):
     )
 
 
-def is_valid_phone_candidate(box, frame_w, frame_h):
+def has_optical_mouse_sensor(crop):
+    """Detects active red optical tracking sensor on underside of computer mice."""
+    if crop is None or crop.size == 0:
+        return False
+    b, g, r = cv2.split(crop)
+    # Optical sensors emit intense pure saturated red:
+    sensor_mask = (r > 165) & (r > (g.astype(int) * 1.6)) & (r > (b.astype(int) * 1.6))
+    red_count = int(np.sum(sensor_mask))
+    return 10 <= red_count <= 800
+
+
+def is_valid_phone_candidate(box, frame_w, frame_h, crop=None):
     """
-    Applies geometric aspect-ratio, dimension, and area filters to reject false positives
-    such as pens, pencils, stylus, wires, fingers, or background borders.
+    Applies geometric aspect-ratio, dimension, and optical filters to reject false positives
+    such as computer mice, pens, pencils, stylus, wires, fingers, or background borders.
     """
     x1, y1, x2, y2 = box
     w = max(1, x2 - x1)
@@ -112,29 +139,31 @@ def is_valid_phone_candidate(box, frame_w, frame_h):
     max_dim = max(w, h)
     area = w * h
 
-    # 1. Reject extremely thin objects (e.g. pens, pencils, wires, stylus)
-    # A pen held in hand is typically 10-25px wide, whereas a smartphone is >= 32px.
-    if min_dim < 32:
+    # 1. Reject objects that are too thin (pens, pencils, wires, stylus)
+    if min_dim < 34:
         return False
 
     # 2. Aspect Ratio Validation:
-    # Modern smartphones have an aspect ratio (longer / shorter) of ~1.6 : 1 to ~2.2 : 1.
-    # Allowing for tilt and perspective foreshortening, the ratio is strictly between 1.0 and 3.0.
-    # Pens, rods, or wires typically have aspect ratios > 3.2 to 10.0+.
+    # Modern smartphones have an aspect ratio (longer / shorter) of ~1.65 : 1 to ~2.3 : 1.
+    # Allowing for tilt, the ratio must be strictly between 1.55 and 2.75.
+    # Pens have aspect ratios > 3.0.
+    # Computer mice and square items have aspect ratios < 1.55.
     aspect_ratio = max_dim / min_dim
-    if aspect_ratio > 3.0:
+    if aspect_ratio < 1.55 or aspect_ratio > 2.75:
         return False
 
     # 3. Minimum and Maximum Area Filters:
-    # Reject tiny artifacts or disproportionately giant false positives
-    min_area = 1800  # e.g., 35px x 52px minimum footprint
+    min_area = 2200
     max_area = int(frame_w * frame_h * 0.35)
     if area < min_area or area > max_area:
         return False
 
     # 4. Longest dimension minimum:
-    # A phone held near the user should be at least 60px long in a 640x480 frame.
-    if max_dim < 60:
+    if max_dim < 65:
+        return False
+
+    # 5. Optical mouse sensor glow rejection
+    if crop is not None and has_optical_mouse_sensor(crop):
         return False
 
     return True
@@ -367,21 +396,22 @@ class GuardianMonitor:
                 frame_count += 1
                 frame_h, frame_w = frame.shape[:2]
 
-                # Run YOLO inference with ByteTrack
+                # Run YOLO inference with ByteTrack including desk peripheral competitor classes
                 results = model.track(
                     frame,
                     persist=True,
                     tracker="bytetrack.yaml",
-                    conf=min(PERSON_CONFIDENCE, PHONE_CONFIDENCE),
-                    iou=0.50,
-                    classes=[PERSON_CLASS, PHONE_CLASS],
+                    conf=0.25,
+                    iou=0.45,
+                    classes=TARGET_CLASSES,
                     imgsz=INFERENCE_SIZE,
                     verbose=False,
                     device="cpu"
                 )
 
                 person_detections = []
-                phone_detections = []
+                raw_phone_candidates = []
+                desk_item_detections = []
 
                 if results and results[0].boxes is not None:
                     for detection in results[0].boxes:
@@ -399,13 +429,30 @@ class GuardianMonitor:
                         if cls_id == PERSON_CLASS and confidence >= PERSON_CONFIDENCE:
                             track_id = int(detection.id[0].item()) if detection.id is not None else None
                             person_detections.append((track_id, confidence, box))
+                        elif cls_id in DESK_ITEM_CLASSES and confidence >= 0.25:
+                            desk_item_detections.append((cls_id, confidence, box))
                         elif cls_id == PHONE_CLASS and confidence >= PHONE_CONFIDENCE:
-                            if is_valid_phone_candidate(box, frame_w, frame_h):
-                                phone_detections.append((confidence, box))
-                            else:
-                                logger.debug("Rejected non-phone object box %s (aspect ratio/dimension)", box)
+                            raw_phone_candidates.append((confidence, box))
 
-                # Render raw phone candidate annotations
+                # Filter phone candidates: eliminate any that overlap with legitimate desk items or fail geometry/optical tests
+                phone_detections = []
+                for confidence, box in raw_phone_candidates:
+                    # Check overlap with any recognized desk item (mouse, remote, keyboard, laptop, book)
+                    overlaps_desk = any(box_iou(box, d_box) > 0.15 for _, _, d_box in desk_item_detections)
+                    if overlaps_desk:
+                        continue
+                    crop = frame[box[1]:box[3], box[0]:box[2]]
+                    if is_valid_phone_candidate(box, frame_w, frame_h, crop):
+                        phone_detections.append((confidence, box))
+
+                # Render recognized legitimate desk items (green border: DESK ITEM (OK))
+                for cls_id, confidence, (dx1, dy1, dx2, dy2) in desk_item_detections:
+                    name = DESK_ITEM_CLASSES.get(cls_id, "DESK ITEM")
+                    cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), (0, 255, 128), 1)
+                    cv2.putText(frame, f"{name} (OK)", (dx1, max(16, dy1 - 4)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 128), 1, cv2.LINE_AA)
+
+                # Render confirmed phone candidate annotations
                 for confidence, (px1, py1, px2, py2) in phone_detections:
                     cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 165, 255), 2)
                     cv2.putText(frame, f"PHONE? {confidence:.2f}", (px1, max(18, py1 - 6)),
