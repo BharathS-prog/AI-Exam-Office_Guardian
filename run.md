@@ -1,17 +1,18 @@
 # Quick Launch Instructions
 
-1. Activate virtual environment:
-   ```powershell
-   .\venv\Scripts\activate
+1. One-Click Launch (Windows):
+   Double-click `start.bat` or run:
+   ```cmd
+   start.bat
    ```
 
-2. Start the full system automatically:
+2. Or run via PowerShell:
    ```powershell
-   python run_project.py
+   .\venv\Scripts\python.exe run_project.py
    ```
    Or start backend and monitor separately:
-   - Backend Server (Waitress WSGI): `python server.py` or `waitress-serve --port=5000 server:app`
-   - AI Camera Monitor: `python face_monitor.py --session DEMO_SESSION`
+   - Backend Server (Waitress WSGI): `.\venv\Scripts\python.exe server.py`
+   - AI Camera Monitor: `.\venv\Scripts\python.exe face_monitor.py --session DEMO_SESSION --camera 0`
 
 3. Access interfaces:
    - Main Dashboard: http://127.0.0.1:5000/
