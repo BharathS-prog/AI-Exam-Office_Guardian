@@ -117,7 +117,23 @@ def run_e2e():
     assert resp.content.startswith(b"%PDF")
     print(f"[PASS] 12. Live GET /api/report/LIVE_DEMO/pdf served {len(resp.content)} bytes of audit PDF")
 
-    print("\n[SUCCESS] ALL END-TO-END NETWORK INTEGRATION TESTS PASSED!")
+    # 10. Hardware IoT / ESP32 BLE Device Scanner
+    ble_payload = {
+        "device_id": "3C:71:BF:12:34:56",
+        "signal_strength": -52,
+        "session_id": "LIVE_DEMO"
+    }
+    resp = requests.post(f"{SERVER_URL}/api/device", json=ble_payload, timeout=3)
+    assert resp.status_code == 200 and resp.json()["ok"] is True
+    print(f"[PASS] 13. Live POST /api/device logged BLE RF device {ble_payload['device_id']}")
+
+    resp = requests.get(f"{SERVER_URL}/api/devices?session_id=LIVE_DEMO", timeout=3)
+    assert resp.status_code == 200
+    devices = resp.json()
+    assert len(devices) >= 1
+    print(f"[PASS] 14. Live GET /api/devices returned {len(devices)} active BLE devices")
+
+    print("\n[SUCCESS] ALL 14 END-TO-END NETWORK INTEGRATION TESTS PASSED!")
 
 if __name__ == "__main__":
     run_e2e()
