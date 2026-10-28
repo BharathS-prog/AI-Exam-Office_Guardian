@@ -6,9 +6,21 @@ import base64
 import argparse
 import logging
 import threading
+import subprocess
 from collections import deque
 from datetime import datetime
 from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+VENV_PYTHON = BASE_DIR / "venv" / "Scripts" / "python.exe"
+
+# Auto-relaunch inside virtual environment if packages are missing in current python
+if VENV_PYTHON.is_file() and sys.executable.lower() != str(VENV_PYTHON).lower():
+    try:
+        import ultralytics
+    except ImportError:
+        cmd = [str(VENV_PYTHON)] + sys.argv
+        sys.exit(subprocess.call(cmd))
 
 import cv2
 import requests
