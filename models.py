@@ -28,4 +28,13 @@ class Violation(Base):
     timestamp = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
     evidence_path = Column(String)
 
+class BLEDevice(Base):
+    __tablename__ = "ble_devices"
+    id = Column(Integer, primary_key=True)
+    session_id = Column(String, default="DEMO_SESSION")
+    device_id = Column(String, nullable=False)
+    signal_strength = Column(Integer, nullable=False)
+    proximity_level = Column(String)
+    last_seen = Column(String, default=lambda: datetime.now().isoformat(timespec="seconds"))
+
 Base.metadata.create_all(engine)

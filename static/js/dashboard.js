@@ -264,6 +264,9 @@ function renderMetrics(stats, state) {
   $('metricActiveSessions').textContent = stats.active_sessions_count ?? 1;
   $('metricTotalEvents').textContent = stats.total_review_events ?? 0;
   $('metricHighPriority').textContent = stats.high_priority_events ?? 0;
+  if ($('metricBleCount')) {
+    $('metricBleCount').textContent = stats.ble_devices_count ?? 0;
+  }
 
   const pendingCount = stats.pending_review_count ?? 0;
   const pendingBadge = $('pendingReviewBadge');
@@ -598,6 +601,10 @@ function updateSystemHealthWidgets(health) {
   }
   if ($('shServerTimestamp')) {
     $('shServerTimestamp').textContent = formatTime(health.timestamp);
+  }
+  if ($('shBleDevices') && App.stats) {
+    const bleCount = App.stats.ble_devices_count ?? 0;
+    $('shBleDevices').textContent = `${bleCount} Detected Signals`;
   }
 }
 

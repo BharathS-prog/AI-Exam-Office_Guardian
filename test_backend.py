@@ -116,7 +116,27 @@ def test_api_suite():
     assert len(res.data) > 1000
     print("[PASS] GET /api/report/TEST_SESSION_01/pdf (generated valid PDF:", len(res.data), "bytes)")
 
-    print("\n[SUCCESS] ALL BACKEND API TESTS COMPLETED AND PASSED!")
+    print("\n--- 11. Testing Hardware IoT / ESP32 BLE Device Scanner API ---")
+    dev_payload = {
+        "device_id": "24:6F:28:AB:CD:EF",
+        "signal_strength": -58,
+        "session_id": "TEST_SESSION_01"
+    }
+    res = client.post("/api/device", json=dev_payload)
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["ok"] is True
+    assert data["proximity_level"] == "IMMEDIATE"
+    print("[PASS] POST /api/device telemetry received:", data)
+
+    res = client.get("/api/devices?session_id=TEST_SESSION_01")
+    assert res.status_code == 200
+    devices = res.get_json()
+    assert len(devices) >= 1
+    assert any(d["device_id"] == "24:6F:28:AB:CD:EF" for d in devices)
+    print("[PASS] GET /api/devices query returned", len(devices), "devices")
+
+    print("\n[SUCCESS] ALL 11 BACKEND API TESTS COMPLETED AND PASSED!")
 
 if __name__ == "__main__":
     test_api_suite()

@@ -98,6 +98,18 @@ def init_db():
                 submitted_at TEXT NOT NULL
             )
         """)
+
+        # 4. BLE Hardware RF Scans table (for ESP32 microcontroller scanner integration)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS ble_devices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT DEFAULT 'DEMO_SESSION',
+                device_id TEXT NOT NULL,
+                signal_strength INTEGER NOT NULL,
+                proximity_level TEXT,
+                last_seen TEXT NOT NULL
+            )
+        """)
         
         # Seed test user if empty
         cur.execute("SELECT COUNT(*) FROM users")
@@ -450,6 +462,10 @@ def get_stats():
             )
             recent_events = [dict(r) for r in cur.fetchall()]
 
+            # BLE RF devices count (ESP32 scanner)
+            cur.execute(f"SELECT COUNT(*) FROM ble_devices {filter_sql}", params)
+            ble_count = cur.fetchone()[0]
+
         # Live stats
         if session_id and session_id != "ALL":
             active_people = live_sessions.get(session_id, {}).get("people_count", 0)
@@ -464,6 +480,7 @@ def get_stats():
             "total_review_events": total_violations,
             "high_priority_events": high_priority_count,
             "pending_review_count": pending_count,
+            "ble_devices_count": ble_count,
             "category_distribution": categories,
             "recent_events": recent_events,
             "system_health": "ONLINE"
@@ -683,7 +700,88 @@ def download_session_pdf(session_id):
         )
     except Exception as exc:
         logger.exception("Failed to generate PDF for %s: %s", sid, exc)
-        return jsonify({"ok": False, "error": f"PDF Generation Error: {str(exc)}"}), 500
+# ---------------------------------------------------------------------------
+# Hardware IoT / ESP32 BLE Device Scanner API
+# ---------------------------------------------------------------------------
+@app.post("/api/device")
+def record_device_scan():
+    """Receives BLE RF signal scans from ESP32 microcontrollers."""
+    data = request.get_json(silent=True) or {}
+    device_id = str(data.get("device_id") or "").strip()
+    if not device_id:
+        return jsonify({"ok": False, "error": "device_id is required"}), 400
+
+    try:
+        rssi = int(data.get("signal_strength", -99))
+    except (TypeError, ValueError):
+        rssi = -99
+
+    session_id = str(data.get("session_id") or "DEMO_SESSION").strip().upper()
+
+    if rssi >= -60:
+        proximity = "IMMEDIATE"
+    elif rssi >= -75:
+        proximity = "NEARBY"
+    else:
+        proximity = "DISTANT"
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            # Upsert or insert device
+            cur.execute("SELECT id FROM ble_devices WHERE device_id = ? AND session_id = ?", (device_id, session_id))
+            row = cur.fetchone()
+            if row:
+                cur.execute(
+                    "UPDATE ble_devices SET signal_strength = ?, proximity_level = ?, last_seen = ? WHERE id = ?",
+                    (rssi, proximity, now_iso, row["id"])
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO ble_devices (session_id, device_id, signal_strength, proximity_level, last_seen) VALUES (?, ?, ?, ?, ?)",
+                    (session_id, device_id, rssi, proximity, now_iso)
+                )
+
+            # Proximity Alert: if a device is in immediate proximity (RSSI >= -50 dBm), create review candidate event
+            if rssi >= -50:
+                cur.execute("""
+                    INSERT INTO violations
+                    (session_id, user_id, violation_type, score, status, timestamp, evidence_path)
+                    VALUES (?, ?, 'PROXIMITY ALERT - BLE RF SIGNAL DETECTED', 35, 'PENDING', ?, NULL)
+                """, (session_id, f"BLE_{device_id[-5:]}", now_iso))
+
+            conn.commit()
+
+        return jsonify({
+            "ok": True,
+            "device_id": device_id,
+            "signal_strength": rssi,
+            "proximity_level": proximity
+        }), 200
+    except Exception as exc:
+        logger.exception("Error recording BLE device: %s", exc)
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.get("/api/devices")
+def get_detected_devices():
+    session_id = request.args.get("session_id", "").strip().upper()
+    query = "SELECT id, session_id, device_id, signal_strength, proximity_level, last_seen FROM ble_devices WHERE 1=1"
+    params = []
+    if session_id and session_id != "ALL":
+        query += " AND session_id = ?"
+        params.append(session_id)
+    query += " ORDER BY last_seen DESC LIMIT 50"
+
+    try:
+        with get_db() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return jsonify([dict(r) for r in rows])
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
 
 # Initialize DB tables/schema on WSGI module load
 init_db()

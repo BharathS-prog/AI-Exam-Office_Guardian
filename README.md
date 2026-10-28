@@ -25,6 +25,7 @@ By marrying high-speed edge computer vision (**Ultralytics YOLOv8n + ByteTrack**
 ### 1. Computer Vision & Edge AI Pipeline (`face_monitor.py`)
 - **YOLOv8 Real-Time Inference**: Powered by lightweight `yolov8n.pt` running CPU inference at 416x416 resolution, achieving smooth real-time tracking on standard laptops without requiring a discrete GPU.
 - **Stable Multi-Person Tracking**: Combines ByteTrack tracking IDs with spatial IoU and centroid distance matching to persist candidate identity across temporary occlusions.
+- **Dual-Cascade Head-Pose & Gaze Analysis**: Embedded OpenCV dual-cascade analysis (`haarcascade_frontalface_default.xml` & `haarcascade_profileface.xml`) evaluates cropped head ROIs in 2–5ms, flagging persistent looking-away ($>3$s) while tolerating natural brief blinks and head shifts.
 - **Temporal Verification Filter**: Rejects momentary camera noise by requiring candidate objects (e.g. mobile phones) to be detected across $\ge 3$ of 8 consecutive frames before signaling an alert.
 - **Score Decay & Event Cooldown**: Dynamically computes candidate risk index (0–100) with a 15-second cooldown and continuous score decay during normal activity.
 - **Non-Blocking Network Worker**: Captures and enqueues snapshots into an asynchronous background queue, ensuring video capture never stutters or drops frames during HTTP transmissions.
@@ -32,21 +33,35 @@ By marrying high-speed edge computer vision (**Ultralytics YOLOv8n + ByteTrack**
 ### 2. Enterprise Monitoring Dashboard (`templates/index.html`)
 - **Modern Dark Glassmorphism**: Designed with an ultra-sleek dark palette (`#080c16`), electric cyan accents (`#00f2fe`), crisp typography, and responsive layouts.
 - **7 Dedicated Management Panes**:
-  1. **Overview**: Executive metrics, real-time radar state, candidate cards, and latest review signals.
+  1. **Overview**: Executive metrics, real-time radar state, candidate cards, live BLE RF scanner stats, and latest review signals.
   2. **Live Monitor**: Live telemetry HUD, camera parameters, and model architecture status.
   3. **Review Events**: Filterable, searchable data grid with status toggles (`PENDING`, `REVIEWED`, `DISMISSED`).
   4. **Evidence Gallery**: Visual thumbnail grid with click-to-open lightbox preview and safe JPEG download.
   5. **Sessions Manager**: Multi-session switching and history tracker.
-  6. **Reports & Analytics**: Category frequency charts, risk distributions, and printable summaries.
-  7. **System Health**: Real-time diagnostic probes for database connection, evidence write permissions, and server heartbeat.
+  6. **Reports & Analytics**: One-click PDF audit report export, category frequency charts, and risk distributions.
+  7. **System Health**: Real-time diagnostic probes for database connection, evidence write permissions, ESP32 BLE telemetry, and server heartbeat.
 - **Live Toast Notification Engine**: Immediate auditory and visual chime alerts when high-risk events occur.
 - **Responsive Architecture**: Fully usable across desktop monitors, laptops, tablets, and mobile devices.
 
 ### 3. Backend & Data Architecture (`server.py`)
+- **Production WSGI Active**: Powered by [Waitress](https://docs.pylonsproject.org/projects/waitress/en/stable/) running 16 high-concurrency worker threads, fully optimized for Windows production environments.
 - **Idempotent Schema Migrations**: Automatically detects and migrates legacy SQLite tables without loss of historical records or evidence files.
 - **Safe Static Evidence Delivery**: Implements path-traversal protection and secure filename sanitization for all evidence screenshots.
-- **Concurrency & Concurrency Locking Prevention**: SQLite connections configured with write timeouts and thread safety for multi-user access.
+- **Concurrency Locking Prevention**: SQLite connections configured with write timeouts and thread safety for multi-user access.
 - **Faculty Management & Candidate Portal**: Built-in credential hashing (`SHA-256`), candidate enrollment, and online test portals.
+
+### 4. Automated Incident & Audit PDF Reports (`report_generator.py`)
+- **One-Click Formal Audit Dossiers**: Generates publication-ready PDF reports via `GET /api/report/<session_id>/pdf` complete with:
+  - Institutional header and compliance metadata (Session ID, Generation Timestamp, Total Review Events).
+  - Risk classification breakdown with visual color-coded priority ratings.
+  - Comprehensive chronological event log with proctor verification status.
+  - High-resolution photographic evidence exhibits embedded directly into the report.
+  - Official proctor / examination administrator signature block.
+
+### 5. Hardware IoT RF Proximity Scanner (`ESP32_code.c++`)
+- **Microcontroller Edge Scanner**: ESP32 firmware continuously scans the 2.4 GHz Bluetooth Low Energy (BLE) spectrum using `BLEScan`.
+- **Rogue Wireless Device Detection**: Detects smartwatches, hidden smartphones, and wireless transmitters by MAC address and Received Signal Strength (RSSI).
+- **Proximity Threshold Warning**: Automatically flags devices with immediate proximity ($RSSI \ge -50\text{ dBm}$) and sends real-time telemetry to `POST /api/device`.
 
 ---
 
@@ -59,27 +74,37 @@ flowchart TD
         B[Candidate Session / Exam Portal<br/>login.html / exam.html]
     end
 
-    subgraph Backend ["Flask Backend Layer (:5000)"]
+    subgraph Backend ["Waitress WSGI Backend Layer (:5000)"]
         C[REST API Router<br/>server.py]
         D[In-Memory Session Registry]
         E[(SQLite DB<br/>exam_guardian.db)]
         F[Isolated Storage<br/>evidence/*.jpg]
+        R[PDF Report Engine<br/>report_generator.py]
     end
 
     subgraph Vision ["Edge AI Vision Subsystem"]
         G[Webcam / DirectShow Device] --> H[OpenCV Capture Loop]
         H --> I[YOLOv8n + ByteTrack Inference]
+        H --> HP[Dual-Cascade Head-Pose Analysis]
         I --> J[Temporal Consistency Check<br/>3/8 Hits & Cooldown]
+        HP --> J
         J --> K[Async Network Worker Queue]
+    end
+
+    subgraph Hardware ["Hardware IoT Scanner"]
+        ESP[ESP32 Microcontroller<br/>ESP32_code.c++] -- "BLEScan (2.4 GHz)" --> BLE[Rogue Smartwatch/Phone]
+        ESP -- "POST /api/device" --> C
     end
 
     K -- "POST /api/state & /api/violation" --> C
     A -- "GET /api/state & /api/stats (2.5s poll)" --> C
     A -- "PATCH /api/violations/:id" --> C
+    A -- "GET /api/report/:sid/pdf" --> R
     B -- "POST /api/login & /api/submit_exam" --> C
     C --> D
     C --> E
     C --> F
+    C --> R
     F -- "GET /api/evidence/:file" --> A
 ```
 
