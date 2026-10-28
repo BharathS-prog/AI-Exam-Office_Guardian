@@ -26,16 +26,16 @@ PERSON_CLASS = 0
 PHONE_CLASS = 67
 
 # Detection & Verification Thresholds
-PERSON_CONFIDENCE = 0.35
-PHONE_CONFIDENCE = 0.25
-INFERENCE_SIZE = 416
+PERSON_CONFIDENCE = 0.40
+PHONE_CONFIDENCE = 0.50
+INFERENCE_SIZE = 640
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
 # Temporal Consistency Parameters
-PHONE_HISTORY_SIZE = 8
-PHONE_HITS_REQUIRED = 3
-PHONE_CLEAR_FRAMES = 12
+PHONE_HISTORY_SIZE = 10
+PHONE_HITS_REQUIRED = 4
+PHONE_CLEAR_FRAMES = 15
 
 PERSON_MEMORY_SECONDS = 3.0
 EVENT_COOLDOWN_SECONDS = 15.0
@@ -86,6 +86,46 @@ def phone_near_person(phone_box, person_box):
         px1 - pw * 0.20 <= cx <= px2 + pw * 0.20
         and py1 - ph * 0.10 <= cy <= py2 + ph * 0.15
     )
+
+
+def is_valid_phone_candidate(box, frame_w, frame_h):
+    """
+    Applies geometric aspect-ratio, dimension, and area filters to reject false positives
+    such as pens, pencils, stylus, wires, fingers, or background borders.
+    """
+    x1, y1, x2, y2 = box
+    w = max(1, x2 - x1)
+    h = max(1, y2 - y1)
+    min_dim = min(w, h)
+    max_dim = max(w, h)
+    area = w * h
+
+    # 1. Reject extremely thin objects (e.g. pens, pencils, wires, stylus)
+    # A pen held in hand is typically 10-25px wide, whereas a smartphone is >= 32px.
+    if min_dim < 32:
+        return False
+
+    # 2. Aspect Ratio Validation:
+    # Modern smartphones have an aspect ratio (longer / shorter) of ~1.6 : 1 to ~2.2 : 1.
+    # Allowing for tilt and perspective foreshortening, the ratio is strictly between 1.0 and 3.0.
+    # Pens, rods, or wires typically have aspect ratios > 3.2 to 10.0+.
+    aspect_ratio = max_dim / min_dim
+    if aspect_ratio > 3.0:
+        return False
+
+    # 3. Minimum and Maximum Area Filters:
+    # Reject tiny artifacts or disproportionately giant false positives
+    min_area = 1800  # e.g., 35px x 52px minimum footprint
+    max_area = int(frame_w * frame_h * 0.35)
+    if area < min_area or area > max_area:
+        return False
+
+    # 4. Longest dimension minimum:
+    # A phone held near the user should be at least 60px long in a 640x480 frame.
+    if max_dim < 60:
+        return False
+
+    return True
 
 
 class GuardianMonitor:
@@ -348,7 +388,10 @@ class GuardianMonitor:
                             track_id = int(detection.id[0].item()) if detection.id is not None else None
                             person_detections.append((track_id, confidence, box))
                         elif cls_id == PHONE_CLASS and confidence >= PHONE_CONFIDENCE:
-                            phone_detections.append((confidence, box))
+                            if is_valid_phone_candidate(box, frame_w, frame_h):
+                                phone_detections.append((confidence, box))
+                            else:
+                                logger.debug("Rejected non-phone object box %s (aspect ratio/dimension)", box)
 
                 # Render raw phone candidate annotations
                 for confidence, (px1, py1, px2, py2) in phone_detections:
