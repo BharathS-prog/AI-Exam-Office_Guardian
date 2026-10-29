@@ -31,8 +31,8 @@ import requests
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_SERVER_URL = os.environ.get("GUARDIAN_SERVER", "http://127.0.0.1:5000")
-# Prefer yolov8s.pt (higher mAP and object discrimination) if present, fallback to yolov8n.pt
-DEFAULT_MODEL_PATH = str(BASE_DIR / "yolov8s.pt") if (BASE_DIR / "yolov8s.pt").is_file() else str(BASE_DIR / "yolov8n.pt")
+# Default to yolov8n.pt for ultra-fast 0-lag real-time CPU performance (30+ FPS display)
+DEFAULT_MODEL_PATH = str(BASE_DIR / "yolov8n.pt")
 DEFAULT_CAMERA_INDEX = int(os.environ.get("GUARDIAN_CAMERA", 0))
 
 # COCO Model Class IDs
@@ -55,17 +55,16 @@ TARGET_CLASSES = [PERSON_CLASS, PHONE_CLASS, MOUSE_CLASS, REMOTE_CLASS, KEYBOARD
 
 # Detection & Verification Thresholds
 PERSON_CONFIDENCE = 0.40
-PHONE_CONFIDENCE = 0.60
-INFERENCE_SIZE = 640
+PHONE_CONFIDENCE = 0.55
+INFERENCE_SIZE = 480
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
 # Temporal Consistency Parameters
-PHONE_HISTORY_SIZE = 10
-PHONE_HITS_REQUIRED = 5
-PHONE_CLEAR_FRAMES = 15
+PHONE_HISTORY_SIZE = 8
+PHONE_HITS_REQUIRED = 4
+PHONE_CLEAR_FRAMES = 12
 
-PERSON_MEMORY_SECONDS = 3.0
 EVENT_COOLDOWN_SECONDS = 15.0
 STATE_UPDATE_INTERVAL = 1.0
 REQUEST_TIMEOUT_SECONDS = 2.5
@@ -82,20 +81,14 @@ logger = logging.getLogger("Monitor")
 def box_iou(a, b):
     """Calculates Intersection-over-Union between two bounding boxes (x1, y1, x2, y2)."""
     ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
+    bx1, bx2 = b[0], b[2]
+    by1, by2 = b[1], b[3]
     ix1, iy1 = max(ax1, bx1), max(ay1, by1)
     ix2, iy2 = min(ax2, bx2), min(ay2, by2)
     inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
     area_a = max(1, (ax2 - ax1) * (ay2 - ay1))
-    area_b = max(1, (bx2 - bx1) * (by2 - bx1))
+    area_b = max(1, (bx2 - bx1) * (by2 - by1))
     return inter / max(1, area_a + area_b - inter)
-
-
-def box_center_distance(a, b):
-    """Calculates Euclidean distance between centers of two boxes."""
-    acx, acy = (a[0] + a[2]) / 2, (a[1] + a[3]) / 2
-    bcx, bcy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
-    return ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5
 
 
 def phone_near_person(phone_box, person_box):
@@ -121,7 +114,7 @@ def has_optical_mouse_sensor(crop):
     if crop is None or crop.size == 0:
         return False
     b, g, r = cv2.split(crop)
-    # Optical sensors emit intense pure saturated red:
+    # Optical sensors emit intense pure saturated red
     sensor_mask = (r > 165) & (r > (g.astype(int) * 1.6)) & (r > (b.astype(int) * 1.6))
     red_count = int(np.sum(sensor_mask))
     return 10 <= red_count <= 800
@@ -147,13 +140,13 @@ def is_valid_phone_candidate(box, frame_w, frame_h, crop=None):
     # Modern smartphones have an aspect ratio (longer / shorter) of ~1.65 : 1 to ~2.3 : 1.
     # Allowing for tilt, the ratio must be strictly between 1.55 and 2.75.
     # Pens have aspect ratios > 3.0.
-    # Computer mice and square items have aspect ratios < 1.55.
+    # Computer mice have aspect ratios < 1.55.
     aspect_ratio = max_dim / min_dim
     if aspect_ratio < 1.55 or aspect_ratio > 2.75:
         return False
 
     # 3. Minimum and Maximum Area Filters:
-    min_area = 2200
+    min_area = 2000
     max_area = int(frame_w * frame_h * 0.35)
     if area < min_area or area > max_area:
         return False
@@ -169,6 +162,76 @@ def is_valid_phone_candidate(box, frame_w, frame_h, crop=None):
     return True
 
 
+class ThreadedCamera:
+    """
+    High-performance zero-latency video grabber.
+    Continuously drains DirectShow frame buffers in a dedicated daemon thread
+    so that read() always returns the instantaneous real-time camera frame.
+    """
+    def __init__(self, src=0, width=640, height=480):
+        self.src = src
+        self.width = width
+        self.height = height
+        self.cap = None
+        self.running = False
+        self.frame = None
+        self.lock = threading.Lock()
+        self.thread = None
+
+        if os.name == "nt":
+            self.cap = cv2.VideoCapture(self.src, cv2.CAP_DSHOW)
+            if not self.cap.isOpened():
+                self.cap.release()
+                self.cap = cv2.VideoCapture(self.src)
+        else:
+            self.cap = cv2.VideoCapture(self.src)
+
+        if self.cap and self.cap.isOpened():
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            ok, initial_frame = self.cap.read()
+            if ok and initial_frame is not None:
+                self.frame = initial_frame
+
+    def start(self):
+        if not self.cap or not self.cap.isOpened():
+            return False
+        self.running = True
+        self.thread = threading.Thread(target=self._capture_worker, daemon=True)
+        self.thread.start()
+        return True
+
+    def _capture_worker(self):
+        while self.running and self.cap and self.cap.isOpened():
+            ok, frame = self.cap.read()
+            if ok and frame is not None:
+                with self.lock:
+                    self.frame = frame
+            else:
+                time.sleep(0.005)
+
+    def read(self):
+        with self.lock:
+            if self.frame is None:
+                return False, None
+            return True, self.frame.copy()
+
+    def isOpened(self):
+        return self.cap is not None and self.cap.isOpened()
+
+    def release(self):
+        self.running = False
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=0.6)
+        if self.cap:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
+
+
 class GuardianMonitor:
     def __init__(self, session_id="DEMO_SESSION", server_url=DEFAULT_SERVER_URL,
                  camera_index=DEFAULT_CAMERA_INDEX, model_path=DEFAULT_MODEL_PATH,
@@ -182,8 +245,16 @@ class GuardianMonitor:
         self.enable_head_pose = enable_head_pose
 
         self.person_states = {}
-        self.tracker_to_person = {}
-        self.next_person_number = 1
+        self.cam = None
+        self.simulating = False
+        self.running = False
+
+        # Detection thread sharing
+        self.detection_lock = threading.Lock()
+        self.latest_people = []
+        self.latest_phones = []
+        self.latest_desk_items = []
+        self.inference_fps = 0.0
 
         # OpenCV Cascades for Head Pose & Orientation Analysis
         self.face_cascade = None
@@ -207,7 +278,7 @@ class GuardianMonitor:
         try:
             self.network_queue.put_nowait((path, payload))
         except queue.Full:
-            logger.warning("Network queue full; dropping %s state update.", path)
+            logger.warning("Network queue full; dropping %s update.", path)
 
     def _network_worker_loop(self):
         session = requests.Session()
@@ -224,7 +295,7 @@ class GuardianMonitor:
                     timeout=REQUEST_TIMEOUT_SECONDS
                 )
                 if resp.status_code >= 400:
-                    logger.warning("%s returned HTTP %d: %s", path, resp.status_code, resp.text[:100])
+                    logger.warning("%s returned HTTP %d", path, resp.status_code)
             except requests.RequestException as exc:
                 logger.debug("Network request to %s failed: %s", path, exc)
             finally:
@@ -249,154 +320,115 @@ class GuardianMonitor:
             logger.error("Frame encode error: %s", exc)
         return None
 
-    def send_event(self, person_id, violation_type, score, frame):
-        screenshot = self.encode_frame(frame)
+    def send_event(self, user_id, violation_type, score, frame):
+        b64_image = self.encode_frame(frame)
         payload = {
             "session_id": self.session_id,
-            "user_id": person_id,
+            "user_id": user_id,
             "violation_type": violation_type,
             "score": round(score),
-            "screenshot": screenshot,
+            "screenshot": b64_image,
             "timestamp": datetime.now().isoformat(timespec="seconds")
         }
         self.enqueue_network("/api/violation", payload)
 
-    def send_live_state(self, people):
+    def send_live_state(self, current_people):
         payload = {
             "session_id": self.session_id,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "people": people,
-            "people_count": len(people)
+            "camera_active": True,
+            "people_count": len(current_people),
+            "people": current_people
         }
         self.enqueue_network("/api/state", payload)
 
-    def get_person_key(self, track_id, box, now):
-        if track_id is not None:
-            old_key = self.tracker_to_person.get(track_id)
-            if old_key in self.person_states:
-                old = self.person_states[old_key]
-                if now - old["last_seen"] <= PERSON_MEMORY_SECONDS:
-                    old["box"] = box
-                    old["track_id"] = track_id
-                    old["last_seen"] = now
-                    return old_key
+    def assign_person_slots(self, person_detections, now):
+        """
+        Guarantees rock-solid candidate identities.
+        In an examination / desk environment:
+        - The primary candidate in front of the screen is ALWAYS Person_1.
+        - Additional background people are assigned Person_2, Person_3, etc.
+        - Person numbers NEVER increment to Person_65.
+        """
+        if not person_detections:
+            return []
 
-        best_key = None
-        best_quality = -1.0
+        # Sort detected persons: primary person (largest box area, center of frame) first
+        def person_rank(item):
+            track_id, conf, box = item
+            area = (box[2] - box[0]) * (box[3] - box[1])
+            cx = (box[0] + box[2]) / 2
+            center_dist = abs(cx - (CAMERA_WIDTH / 2))
+            return -(area - center_dist * 20)
 
-        for key, state in self.person_states.items():
-            if now - state["last_seen"] > PERSON_MEMORY_SECONDS:
-                continue
-            old_box = state["box"]
-            overlap = box_iou(box, old_box)
-            dist = box_center_distance(box, old_box)
-            max_dist = max(100.0, (box[2] - box[0]) * 0.70)
-            if overlap >= 0.10 or dist <= max_dist:
-                quality = overlap - dist / 10000.0
-                if quality > best_quality:
-                    best_quality = quality
-                    best_key = key
+        sorted_persons = sorted(person_detections, key=person_rank)
 
-        if best_key is None:
-            best_key = f"Person_{self.next_person_number}"
-            self.next_person_number += 1
-            self.person_states[best_key] = {
-                "box": box,
-                "track_id": track_id,
-                "last_seen": now,
-                "phone_history": deque(maxlen=PHONE_HISTORY_SIZE),
-                "phone_active": False,
-                "phone_clear_frames": 0,
-                "head_pose": "FORWARD",
-                "away_start_time": None,
-                "away_duration": 0.0,
-                "score": 0.0,
-                "score_time": now,
-                "last_event_time": 0.0,
-                "status": "MONITORING - NO PHONE DETECTED"
-            }
+        assigned = []
+        for idx, (track_id, conf, box) in enumerate(sorted_persons):
+            slot_id = f"Person_{idx + 1}"
+            if slot_id not in self.person_states:
+                self.person_states[slot_id] = {
+                    "box": box,
+                    "track_id": track_id,
+                    "last_seen": now,
+                    "phone_history": deque(maxlen=PHONE_HISTORY_SIZE),
+                    "phone_active": False,
+                    "phone_clear_frames": 0,
+                    "head_pose": "FORWARD",
+                    "away_start_time": None,
+                    "away_duration": 0.0,
+                    "score": 0.0,
+                    "score_time": now,
+                    "last_event_time": 0.0,
+                    "status": "MONITORING - ATTENTIVE"
+                }
+            state = self.person_states[slot_id]
+            state["box"] = box
+            state["track_id"] = track_id
+            state["last_seen"] = now
+            assigned.append((slot_id, conf, box))
 
-        state = self.person_states[best_key]
-        state["box"] = box
-        state["track_id"] = track_id
-        state["last_seen"] = now
-        if track_id is not None:
-            self.tracker_to_person[track_id] = best_key
-        return best_key
+        return assigned
 
-    def run(self):
-        logger.info("Initializing AI Guardian Monitor...")
-        logger.info("Session ID:  %s", self.session_id)
-        logger.info("Server URL:  %s", self.server_url)
-        logger.info("Model File:  %s", self.model_path)
-
-        # 1. Load YOLO model
+    def _inference_worker(self):
+        """
+        Background inference loop running asynchronously.
+        Executes YOLO and head-pose cascades on the latest available frame
+        without stalling or lagging the 30 FPS camera display thread.
+        """
         from ultralytics import YOLO
+        import torch
+        try:
+            torch.set_num_threads(4)
+        except Exception:
+            pass
+
         try:
             model = YOLO(self.model_path)
-            logger.info("Ultralytics YOLO model loaded successfully.")
+            logger.info("YOLO model loaded in background worker.")
         except Exception as exc:
             logger.error("Failed to load model '%s': %s", self.model_path, exc)
-            return False
+            return
 
-        # 2. Start background network thread
-        self.start_network_thread()
+        while self.running:
+            if self.simulating:
+                time.sleep(0.04)
+                continue
 
-        # 3. Open Video Capture
-        cap = None
-        simulating = False
+            if not self.cam or not self.cam.isOpened():
+                time.sleep(0.01)
+                continue
 
-        if os.name == "nt":
-            cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
-            if not cap.isOpened():
-                cap.release()
-                cap = cv2.VideoCapture(self.camera_index)
-        else:
-            cap = cv2.VideoCapture(self.camera_index)
+            ok, frame = self.cam.read()
+            if not ok or frame is None:
+                time.sleep(0.005)
+                continue
 
-        if not cap or not cap.isOpened():
-            logger.warning("Camera index %d could not be opened.", self.camera_index)
-            # Notify backend that camera is unavailable
-            self.send_live_state([])
-            if self.test_frames > 0:
-                logger.info("Entering simulated synthetic frame mode for %d test frames...", self.test_frames)
-                simulating = True
-            else:
-                logger.error("No camera found and not in test mode. Exiting monitor cleanly.")
-                self.stop_network_thread()
-                return False
-        else:
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            now = time.monotonic()
+            frame_h, frame_w = frame.shape[:2]
 
-        last_state_update = 0.0
-        frame_count = 0
-        fps_start = time.monotonic()
-        fps = 0.0
-
-        try:
-            while True:
-                if simulating:
-                    # Create a synthetic canvas frame for test verification
-                    import numpy as np
-                    frame = np.zeros((CAMERA_HEIGHT, CAMERA_WIDTH, 3), dtype=np.uint8)
-                    cv2.putText(frame, f"TEST SIMULATION FRAME {frame_count+1}", (50, 100),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 200), 2)
-                    time.sleep(0.05)
-                    ok = True
-                else:
-                    ok, frame = cap.read()
-                    if not ok:
-                        logger.warning("Failed to grab video frame. Re-attempting...")
-                        time.sleep(0.1)
-                        continue
-
-                now = time.monotonic()
-                frame_count += 1
-                frame_h, frame_w = frame.shape[:2]
-
-                # Run YOLO inference with ByteTrack including desk peripheral competitor classes
+            try:
+                # Run YOLO tracking with desk peripheral competitor classes
                 results = model.track(
                     frame,
                     persist=True,
@@ -434,10 +466,9 @@ class GuardianMonitor:
                         elif cls_id == PHONE_CLASS and confidence >= PHONE_CONFIDENCE:
                             raw_phone_candidates.append((confidence, box))
 
-                # Filter phone candidates: eliminate any that overlap with legitimate desk items or fail geometry/optical tests
+                # Filter phone candidates
                 phone_detections = []
                 for confidence, box in raw_phone_candidates:
-                    # Check overlap with any recognized desk item (mouse, remote, keyboard, laptop, book)
                     overlaps_desk = any(box_iou(box, d_box) > 0.15 for _, _, d_box in desk_item_detections)
                     if overlaps_desk:
                         continue
@@ -445,33 +476,20 @@ class GuardianMonitor:
                     if is_valid_phone_candidate(box, frame_w, frame_h, crop):
                         phone_detections.append((confidence, box))
 
-                # Render recognized legitimate desk items (green border: DESK ITEM (OK))
-                for cls_id, confidence, (dx1, dy1, dx2, dy2) in desk_item_detections:
-                    name = DESK_ITEM_CLASSES.get(cls_id, "DESK ITEM")
-                    cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), (0, 255, 128), 1)
-                    cv2.putText(frame, f"{name} (OK)", (dx1, max(16, dy1 - 4)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 128), 1, cv2.LINE_AA)
+                # Assign stable person slots (Person_1, etc.)
+                assigned_people = self.assign_person_slots(person_detections, now)
 
-                # Render confirmed phone candidate annotations
-                for confidence, (px1, py1, px2, py2) in phone_detections:
-                    cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 165, 255), 2)
-                    cv2.putText(frame, f"PHONE? {confidence:.2f}", (px1, max(18, py1 - 6)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 165, 255), 2, cv2.LINE_AA)
-
-                current_people = []
+                # Head pose analysis on primary person
                 gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if (self.enable_head_pose and self.face_cascade) else None
+                processed_people = []
 
-                for track_id, person_conf, person_box in person_detections:
-                    user_id = self.get_person_key(track_id, person_box, now)
+                for user_id, person_conf, person_box in assigned_people:
                     state = self.person_states[user_id]
-
-                    # Score decay over time without violations
                     elapsed = max(0.0, now - state["score_time"])
                     state["score"] = max(0.0, state["score"] - elapsed * 0.4)
                     state["score_time"] = now
-                    state["last_seen"] = now
 
-                    # 1. Phone proximity check
+                    # Phone proximity check
                     phone_candidate = any(
                         phone_near_person(ph_box, person_box)
                         for _, ph_box in phone_detections
@@ -484,7 +502,7 @@ class GuardianMonitor:
                     else:
                         state["phone_clear_frames"] += 1
 
-                    # Trigger candidate phone event after temporal consistency checks (3/8 hits)
+                    # Trigger candidate phone event after temporal consistency checks
                     if hits >= PHONE_HITS_REQUIRED and not state["phone_active"]:
                         state["phone_active"] = True
                         if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
@@ -497,7 +515,7 @@ class GuardianMonitor:
                         state["phone_active"] = False
                         state["phone_history"].clear()
 
-                    # 2. Facial Orientation & Head-Pose Analysis
+                    # Facial orientation
                     pose = "FORWARD"
                     if self.enable_head_pose and self.face_cascade and gray_frame is not None:
                         px1, py1, px2, py2 = person_box
@@ -530,7 +548,6 @@ class GuardianMonitor:
 
                     state["head_pose"] = pose
 
-                    # Temporal check: persistent head turning away for >= 3.0 seconds
                     if state.get("away_duration", 0.0) >= 3.0:
                         if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
                             state["score"] = min(100.0, state["score"] + 20.0)
@@ -538,7 +555,6 @@ class GuardianMonitor:
                             self.send_event(user_id, "PERSISTENT HEAD TURN - REVIEW", state["score"], frame.copy())
                             logger.info("Triggered head turn event for %s (away duration: %.1fs)", user_id, state["away_duration"])
 
-                    # Determine status and label color
                     if state["phone_active"]:
                         status, color = "PHONE OBSERVED - REVIEW", (0, 0, 255)
                     elif state.get("away_duration", 0.0) >= 3.0:
@@ -554,16 +570,11 @@ class GuardianMonitor:
                         color = (180, 180, 180) if pose == "FORWARD" else (0, 220, 255)
 
                     state["status"] = status
-                    bx1, by1, bx2, by2 = person_box
-                    cv2.rectangle(frame, (bx1, by1), (bx2, by2), color, 2)
-                    label = f"{user_id} | {status} | Score: {round(state['score'])}/100"
-                    cv2.putText(frame, label, (bx1, max(22, by1 - 8)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 2, cv2.LINE_AA)
-
-                    current_people.append({
+                    processed_people.append({
                         "user_id": user_id,
-                        "track_id": track_id,
+                        "box": person_box,
                         "status": status,
+                        "color": color,
                         "score": round(state["score"]),
                         "phone_confirmed": bool(state["phone_active"]),
                         "phone_candidate": bool(phone_candidate),
@@ -572,50 +583,139 @@ class GuardianMonitor:
                         "person_confidence": round(person_conf, 3)
                     })
 
-                # Expire lost person states
-                for key, state in list(self.person_states.items()):
-                    if now - state["last_seen"] > PERSON_MEMORY_SECONDS:
-                        self.person_states.pop(key, None)
-                        for trk_id, m_key in list(self.tracker_to_person.items()):
-                            if m_key == key:
-                                self.tracker_to_person.pop(trk_id, None)
+                # Publish detection snapshot atomically
+                with self.detection_lock:
+                    self.latest_people = processed_people
+                    self.latest_phones = phone_detections
+                    self.latest_desk_items = desk_item_detections
+                    self.inference_fps = 1.0 / max(0.001, time.monotonic() - now)
 
-                # FPS calculation
+            except Exception as exc:
+                logger.error("Inference worker error: %s", exc)
+
+            time.sleep(0.005)
+
+    def run(self):
+        logger.info("Initializing AI Guardian Monitor...")
+        logger.info("Session ID:  %s", self.session_id)
+        logger.info("Server URL:  %s", self.server_url)
+        logger.info("Model File:  %s", self.model_path)
+
+        # 1. Start background network thread
+        self.start_network_thread()
+
+        # 2. Open Zero-Lag Threaded Video Capture
+        self.running = True
+        self.simulating = False
+        self.cam = ThreadedCamera(self.camera_index, CAMERA_WIDTH, CAMERA_HEIGHT)
+
+        if not self.cam.isOpened():
+            logger.warning("Camera index %d could not be opened.", self.camera_index)
+            self.send_live_state([])
+            if self.test_frames > 0:
+                logger.info("Entering simulated synthetic frame mode for %d test frames...", self.test_frames)
+                self.simulating = True
+            else:
+                logger.error("No camera found and not in test mode. Exiting monitor cleanly.")
+                self.stop_network_thread()
+                return False
+        else:
+            self.cam.start()
+            logger.info("Zero-Lag Threaded Camera pipeline started successfully.")
+
+        # 3. Start Asynchronous Inference Thread
+        inf_thread = threading.Thread(target=self._inference_worker, daemon=True)
+        inf_thread.start()
+
+        # 4. Main GUI Display Loop (Real-Time 30+ FPS, Zero-Lag)
+        last_state_update = 0.0
+        fps_start = time.monotonic()
+        display_frame_count = 0
+        display_fps = 30.0
+
+        try:
+            while self.running:
+                if self.simulating:
+                    frame = np.zeros((CAMERA_HEIGHT, CAMERA_WIDTH, 3), dtype=np.uint8)
+                    cv2.putText(frame, f"TEST SIMULATION FRAME {display_frame_count+1}", (50, 100),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 200), 2)
+                    time.sleep(0.03)
+                    ok = True
+                else:
+                    ok, frame = self.cam.read()
+                    if not ok or frame is None:
+                        time.sleep(0.005)
+                        continue
+
+                display_frame_count += 1
+                now = time.monotonic()
+                frame_h, frame_w = frame.shape[:2]
+
+                # Fetch latest detection results atomically
+                with self.detection_lock:
+                    people = list(self.latest_people)
+                    phones = list(self.latest_phones)
+                    desk_items = list(self.latest_desk_items)
+
+                # Render recognized legitimate desk items (green border: DESK ITEM (OK))
+                for cls_id, confidence, (dx1, dy1, dx2, dy2) in desk_items:
+                    name = DESK_ITEM_CLASSES.get(cls_id, "DESK ITEM")
+                    cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), (0, 255, 128), 1)
+                    cv2.putText(frame, f"{name} (OK)", (dx1, max(16, dy1 - 4)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 128), 1, cv2.LINE_AA)
+
+                # Render confirmed phone candidate annotations
+                for confidence, (px1, py1, px2, py2) in phones:
+                    cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 165, 255), 2)
+                    cv2.putText(frame, f"PHONE? {confidence:.2f}", (px1, max(18, py1 - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 165, 255), 2, cv2.LINE_AA)
+
+                # Render people bounding boxes & state
+                for p in people:
+                    bx1, by1, bx2, by2 = p["box"]
+                    color = p["color"]
+                    cv2.rectangle(frame, (bx1, by1), (bx2, by2), color, 2)
+                    label = f"{p['user_id']} | {p['status']} | Score: {p['score']}/100"
+                    cv2.putText(frame, label, (bx1, max(22, by1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 2, cv2.LINE_AA)
+
+                # Display FPS calculation
                 elapsed_fps = now - fps_start
                 if elapsed_fps >= 1.0:
-                    fps = frame_count / elapsed_fps
-                    frame_count = 0
+                    display_fps = display_frame_count / elapsed_fps
+                    display_frame_count = 0
                     fps_start = now
 
                 # Header Overlay
                 cv2.rectangle(frame, (0, 0), (frame_w, 36), (20, 20, 25), -1)
                 header = (
-                    f"AI GUARDIAN | Session: {self.session_id} | People: {len(current_people)} | "
-                    f"Phones: {len(phone_detections)} | FPS: {fps:.1f} | Q: Exit"
+                    f"AI GUARDIAN | Session: {self.session_id} | People: {len(people)} | "
+                    f"Phones: {len(phones)} | FPS: {display_fps:.1f} (0-Lag) | Q: Exit"
                 )
-                cv2.putText(frame, header, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2, cv2.LINE_AA)
+                cv2.putText(frame, header, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2, cv2.LINE_AA)
 
-                # Send state updates periodically
+                # Send state updates periodically to dashboard (1.0s interval)
                 if now - last_state_update >= STATE_UPDATE_INTERVAL:
-                    self.send_live_state(current_people)
+                    self.send_live_state(people)
                     last_state_update = now
 
                 if not self.headless:
                     cv2.imshow("AI Exam & Office Guardian", frame)
                     key = cv2.waitKey(1) & 0xFF
-                    if key in (ord("q"), ord("Q")):
-                        logger.info("Exit requested by user.")
+                    if key in (ord("q"), ord("Q"), 27):
+                        logger.info("Exit requested by user ('Q' pressed).")
                         break
 
-                if self.test_frames > 0 and frame_count >= self.test_frames:
+                if self.test_frames > 0 and display_frame_count >= self.test_frames:
                     logger.info("Completed %d test frames.", self.test_frames)
                     break
 
         except KeyboardInterrupt:
             logger.info("Monitoring terminated via KeyboardInterrupt.")
         finally:
-            if cap:
-                cap.release()
+            self.running = False
+            if self.cam:
+                self.cam.release()
             if not self.headless:
                 cv2.destroyAllWindows()
             self.stop_network_thread()
@@ -640,7 +740,6 @@ if __name__ == "__main__":
     args = parse_args()
     sid = args.session
     if not sid:
-        # Check environment or allow interactive input if stdin is interactive
         if sys.stdin.isatty():
             try:
                 sid = input("Enter Session ID [DEMO_SESSION]: ").strip().upper()
