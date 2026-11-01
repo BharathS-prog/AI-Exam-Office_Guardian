@@ -31,8 +31,9 @@ import requests
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_SERVER_URL = os.environ.get("GUARDIAN_SERVER", "http://127.0.0.1:5000")
-# Default to yolov8n.pt for ultra-fast 0-lag real-time CPU performance (30+ FPS display)
-DEFAULT_MODEL_PATH = str(BASE_DIR / "yolov8n.pt")
+DETECTOR_MODEL_PATH = str(BASE_DIR / "yolov8n.pt")
+POSE_MODEL_PATH = str(BASE_DIR / "yolov8n-pose.pt")
+CLASSIFIER_MODEL_PATH = str(BASE_DIR / "guardian_classifier.pt")
 DEFAULT_CAMERA_INDEX = int(os.environ.get("GUARDIAN_CAMERA", 0))
 
 # COCO Model Class IDs
@@ -55,15 +56,15 @@ TARGET_CLASSES = [PERSON_CLASS, PHONE_CLASS, MOUSE_CLASS, REMOTE_CLASS, KEYBOARD
 
 # Detection & Verification Thresholds
 PERSON_CONFIDENCE = 0.40
-PHONE_CONFIDENCE = 0.55
+PHONE_CONFIDENCE = 0.45
 INFERENCE_SIZE = 480
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
 # Temporal Consistency Parameters
 PHONE_HISTORY_SIZE = 8
-PHONE_HITS_REQUIRED = 4
-PHONE_CLEAR_FRAMES = 12
+PHONE_HITS_REQUIRED = 3
+PHONE_CLEAR_FRAMES = 10
 
 EVENT_COOLDOWN_SECONDS = 15.0
 STATE_UPDATE_INTERVAL = 1.0
@@ -96,70 +97,12 @@ def phone_near_person(phone_box, person_box):
     px1, py1, px2, py2 = person_box
     ox1, oy1, ox2, oy2 = phone_box
     pw, ph = max(1, px2 - px1), max(1, py2 - py1)
-    ow, oh = max(1, ox2 - ox1), max(1, oy2 - oy1)
-
-    # Reject box if phone appears unrealistically huge relative to person
-    if ow > pw * 0.70 or oh > ph * 0.75:
-        return False
 
     cx, cy = (ox1 + ox2) / 2, (oy1 + oy2) / 2
     return (
-        px1 - pw * 0.20 <= cx <= px2 + pw * 0.20
-        and py1 - ph * 0.10 <= cy <= py2 + ph * 0.15
+        px1 - pw * 0.30 <= cx <= px2 + pw * 0.30
+        and py1 - ph * 0.20 <= cy <= py2 + ph * 0.25
     )
-
-
-def has_optical_mouse_sensor(crop):
-    """Detects active red optical tracking sensor on underside of computer mice."""
-    if crop is None or crop.size == 0:
-        return False
-    b, g, r = cv2.split(crop)
-    # Optical sensors emit intense pure saturated red
-    sensor_mask = (r > 165) & (r > (g.astype(int) * 1.6)) & (r > (b.astype(int) * 1.6))
-    red_count = int(np.sum(sensor_mask))
-    return 10 <= red_count <= 800
-
-
-def is_valid_phone_candidate(box, frame_w, frame_h, crop=None):
-    """
-    Applies geometric aspect-ratio, dimension, and optical filters to reject false positives
-    such as computer mice, pens, pencils, stylus, wires, fingers, or background borders.
-    """
-    x1, y1, x2, y2 = box
-    w = max(1, x2 - x1)
-    h = max(1, y2 - y1)
-    min_dim = min(w, h)
-    max_dim = max(w, h)
-    area = w * h
-
-    # 1. Reject objects that are too thin (pens, pencils, wires, stylus)
-    if min_dim < 34:
-        return False
-
-    # 2. Aspect Ratio Validation:
-    # Modern smartphones have an aspect ratio (longer / shorter) of ~1.65 : 1 to ~2.3 : 1.
-    # Allowing for tilt, the ratio must be strictly between 1.55 and 2.75.
-    # Pens have aspect ratios > 3.0.
-    # Computer mice have aspect ratios < 1.55.
-    aspect_ratio = max_dim / min_dim
-    if aspect_ratio < 1.55 or aspect_ratio > 2.75:
-        return False
-
-    # 3. Minimum and Maximum Area Filters:
-    min_area = 2000
-    max_area = int(frame_w * frame_h * 0.35)
-    if area < min_area or area > max_area:
-        return False
-
-    # 4. Longest dimension minimum:
-    if max_dim < 65:
-        return False
-
-    # 5. Optical mouse sensor glow rejection
-    if crop is not None and has_optical_mouse_sensor(crop):
-        return False
-
-    return True
 
 
 class ThreadedCamera:
@@ -234,12 +177,14 @@ class ThreadedCamera:
 
 class GuardianMonitor:
     def __init__(self, session_id="DEMO_SESSION", server_url=DEFAULT_SERVER_URL,
-                 camera_index=DEFAULT_CAMERA_INDEX, model_path=DEFAULT_MODEL_PATH,
+                 camera_index=DEFAULT_CAMERA_INDEX, model_path=DETECTOR_MODEL_PATH,
                  headless=False, test_frames=0, enable_head_pose=True):
         self.session_id = str(session_id).strip().upper() or "DEMO_SESSION"
         self.server_url = server_url.rstrip("/")
         self.camera_index = camera_index
         self.model_path = model_path
+        self.pose_model_path = POSE_MODEL_PATH
+        self.classifier_path = CLASSIFIER_MODEL_PATH
         self.headless = headless
         self.test_frames = test_frames
         self.enable_head_pose = enable_head_pose
@@ -252,24 +197,10 @@ class GuardianMonitor:
         # Detection thread sharing
         self.detection_lock = threading.Lock()
         self.latest_people = []
-        self.latest_phones = []
-        self.latest_desk_items = []
+        self.latest_annotated_objects = []
         self.inference_fps = 0.0
 
-        # OpenCV Cascades for Head Pose & Orientation Analysis
-        self.face_cascade = None
-        self.profile_cascade = None
-        if self.enable_head_pose:
-            try:
-                fc = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-                pc = cv2.data.haarcascades + 'haarcascade_profileface.xml'
-                if os.path.isfile(fc) and os.path.isfile(pc):
-                    self.face_cascade = cv2.CascadeClassifier(fc)
-                    self.profile_cascade = cv2.CascadeClassifier(pc)
-                    logger.info("Facial orientation and head-pose cascades loaded.")
-            except Exception as exc:
-                logger.warning("Could not load facial orientation cascades: %s", exc)
-
+        # Network Queue
         self.network_queue = queue.Queue(maxsize=30)
         self.stop_network_worker = threading.Event()
         self.network_thread = None
@@ -342,59 +273,74 @@ class GuardianMonitor:
         }
         self.enqueue_network("/api/state", payload)
 
-    def assign_person_slots(self, person_detections, now):
+    def analyze_person_skeleton(self, kps, frame_w, frame_h):
         """
-        Guarantees rock-solid candidate identities.
-        In an examination / desk environment:
-        - The primary candidate in front of the screen is ALWAYS Person_1.
-        - Additional background people are assigned Person_2, Person_3, etc.
-        - Person numbers NEVER increment to Person_65.
+        Analyzes 17 COCO keypoints to determine exact candidate actions.
+        0: nose, 1: left_eye, 2: right_eye, 3: left_ear, 4: right_ear,
+        5: left_shoulder, 6: right_shoulder, 7: left_elbow, 8: right_elbow,
+        9: left_wrist, 10: right_wrist
         """
-        if not person_detections:
-            return []
+        nose = kps[0]
+        l_eye, r_eye = kps[1], kps[2]
+        l_ear, r_ear = kps[3], kps[4]
+        l_sh, r_sh = kps[5], kps[6]
+        l_wr, r_wr = kps[9], kps[10]
 
-        # Sort detected persons: primary person (largest box area, center of frame) first
-        def person_rank(item):
-            track_id, conf, box = item
-            area = (box[2] - box[0]) * (box[3] - box[1])
-            cx = (box[0] + box[2]) / 2
-            center_dist = abs(cx - (CAMERA_WIDTH / 2))
-            return -(area - center_dist * 20)
+        actions = []
+        gaze_state = "FACING_SCREEN"
 
-        sorted_persons = sorted(person_detections, key=person_rank)
+        # 1. Head Pose & Gaze Direction (Yaw & Pitch)
+        if l_eye[2] > 0.4 and r_eye[2] > 0.4 and nose[2] > 0.4:
+            eye_dist = abs(l_eye[0] - r_eye[0])
+            if eye_dist > 8:
+                min_eye_x = min(r_eye[0], l_eye[0])
+                rel_pos = (nose[0] - min_eye_x) / eye_dist
+                if rel_pos < 0.22:
+                    gaze_state = "LOOKING_RIGHT"
+                elif rel_pos > 0.78:
+                    gaze_state = "LOOKING_LEFT"
+                else:
+                    gaze_state = "FACING_SCREEN"
+                    
+            # Check downward pitch (reading desk / lap)
+            eye_avg_y = (l_eye[1] + r_eye[1]) / 2
+            if nose[1] - eye_avg_y > eye_dist * 0.95:
+                gaze_state = "LOOKING_DOWN"
+        elif l_ear[2] > 0.4 and l_eye[2] > 0.4:
+            gaze_state = "LOOKING_LEFT"
+        elif r_ear[2] > 0.4 and r_eye[2] > 0.4:
+            gaze_state = "LOOKING_RIGHT"
+        elif nose[2] < 0.2 and l_eye[2] < 0.2 and r_eye[2] < 0.2:
+            gaze_state = "FACE_OCCLUDED"
 
-        assigned = []
-        for idx, (track_id, conf, box) in enumerate(sorted_persons):
-            slot_id = f"Person_{idx + 1}"
-            if slot_id not in self.person_states:
-                self.person_states[slot_id] = {
-                    "box": box,
-                    "track_id": track_id,
-                    "last_seen": now,
-                    "phone_history": deque(maxlen=PHONE_HISTORY_SIZE),
-                    "phone_active": False,
-                    "phone_clear_frames": 0,
-                    "head_pose": "FORWARD",
-                    "away_start_time": None,
-                    "away_duration": 0.0,
-                    "score": 0.0,
-                    "score_time": now,
-                    "last_event_time": 0.0,
-                    "status": "MONITORING - ATTENTIVE"
-                }
-            state = self.person_states[slot_id]
-            state["box"] = box
-            state["track_id"] = track_id
-            state["last_seen"] = now
-            assigned.append((slot_id, conf, box))
+        actions.append(gaze_state)
 
-        return assigned
+        # 2. Hand-to-Ear Action (Secret Phone Call or Earbud Adjustment)
+        for ear, ear_name in [(l_ear, "LEFT"), (r_ear, "RIGHT")]:
+            if ear[2] > 0.25:
+                for wr in [l_wr, r_wr]:
+                    if wr[2] > 0.20:
+                        dist = np.hypot(ear[0] - wr[0], ear[1] - wr[1])
+                        if dist < 85:
+                            actions.append("HAND_TO_EAR")
+                            break
+
+        # 3. Hand Raised in front of chest / face (holding object)
+        if l_sh[2] > 0.25 and r_sh[2] > 0.25:
+            sh_y = (l_sh[1] + r_sh[1]) / 2
+            for wr in [l_wr, r_wr]:
+                if wr[2] > 0.25 and wr[1] < sh_y + 35:
+                    actions.append("HAND_RAISED")
+                    break
+
+        return gaze_state, actions
 
     def _inference_worker(self):
         """
-        Background inference loop running asynchronously.
-        Executes YOLO and head-pose cascades on the latest available frame
-        without stalling or lagging the 30 FPS camera display thread.
+        Dual-Model Asynchronous Inference Loop:
+        1. YOLO-Pose tracks human skeletons, counts candidates, and recognizes actions.
+        2. YOLO-Detector + Trained Classifier detects and accurately classifies objects
+           (cell phone, packaging box, pen/stationery, mouse, book/notes).
         """
         from ultralytics import YOLO
         import torch
@@ -403,12 +349,29 @@ class GuardianMonitor:
         except Exception:
             pass
 
+        # Load models
         try:
-            model = YOLO(self.model_path)
-            logger.info("YOLO model loaded in background worker.")
+            det_model = YOLO(self.model_path)
+            logger.info("YOLO Detector loaded.")
         except Exception as exc:
-            logger.error("Failed to load model '%s': %s", self.model_path, exc)
+            logger.error("Failed to load detector '%s': %s", self.model_path, exc)
             return
+
+        pose_model = None
+        if os.path.isfile(self.pose_model_path):
+            try:
+                pose_model = YOLO(self.pose_model_path)
+                logger.info("YOLO Pose Action model loaded.")
+            except Exception as exc:
+                logger.warning("Could not load pose model: %s", exc)
+
+        classifier_model = None
+        if os.path.isfile(self.classifier_model_path):
+            try:
+                classifier_model = YOLO(self.classifier_model_path)
+                logger.info("Trained Guardian Classifier model loaded.")
+            except Exception as exc:
+                logger.warning("Could not load classifier model: %s", exc)
 
         while self.running:
             if self.simulating:
@@ -428,166 +391,251 @@ class GuardianMonitor:
             frame_h, frame_w = frame.shape[:2]
 
             try:
-                # Run YOLO tracking with desk peripheral competitor classes
-                results = model.track(
-                    frame,
-                    persist=True,
-                    tracker="bytetrack.yaml",
-                    conf=0.25,
-                    iou=0.45,
-                    classes=TARGET_CLASSES,
-                    imgsz=INFERENCE_SIZE,
-                    verbose=False,
-                    device="cpu"
-                )
+                # -----------------------------------------------------------
+                # 1. Person Skeletons & Action Recognition (YOLO-Pose)
+                # -----------------------------------------------------------
+                skeleton_people = []
+                if pose_model is not None:
+                    pose_res = pose_model(frame, imgsz=INFERENCE_SIZE, conf=0.35, verbose=False)[0]
+                    if pose_res.boxes is not None and len(pose_res.boxes) > 0:
+                        for idx, (b, kp) in enumerate(zip(pose_res.boxes, pose_res.keypoints)):
+                            coords = [int(v) for v in b.xyxy[0].tolist()]
+                            x1 = max(0, min(coords[0], frame_w - 1))
+                            y1 = max(0, min(coords[1], frame_h - 1))
+                            x2 = max(0, min(coords[2], frame_w - 1))
+                            y2 = max(0, min(coords[3], frame_h - 1))
+                            conf = float(b.conf[0])
+                            k_data = kp.data[0].cpu().numpy()
+                            gaze, actions = self.analyze_person_skeleton(k_data, frame_w, frame_h)
+                            skeleton_people.append({
+                                "box": (x1, y1, x2, y2),
+                                "conf": conf,
+                                "gaze": gaze,
+                                "actions": actions
+                            })
 
-                person_detections = []
-                raw_phone_candidates = []
-                desk_item_detections = []
+                # Sort skeletons so primary candidate (center, largest) is first
+                if skeleton_people:
+                    def sk_rank(item):
+                        box = item["box"]
+                        area = (box[2] - box[0]) * (box[3] - box[1])
+                        cx = (box[0] + box[2]) / 2
+                        return -(area - abs(cx - (frame_w / 2)) * 25)
+                    skeleton_people = sorted(skeleton_people, key=sk_rank)
 
-                if results and results[0].boxes is not None:
-                    for detection in results[0].boxes:
-                        cls_id = int(detection.cls[0].item())
-                        confidence = float(detection.conf[0].item())
-                        coords = tuple(int(v) for v in detection.xyxy[0].tolist())
+                # -----------------------------------------------------------
+                # 2. Object Detection & Fine-Grained Classifier
+                # -----------------------------------------------------------
+                det_res = det_model(frame, imgsz=INFERENCE_SIZE, conf=0.25, classes=TARGET_CLASSES, verbose=False)[0]
+
+                raw_objects = []
+                if det_res.boxes is not None:
+                    for d in det_res.boxes:
+                        cls_id = int(d.cls[0].item())
+                        conf = float(d.conf[0].item())
+                        coords = tuple(int(v) for v in d.xyxy[0].tolist())
                         x1 = max(0, min(coords[0], frame_w - 1))
                         y1 = max(0, min(coords[1], frame_h - 1))
                         x2 = max(0, min(coords[2], frame_w - 1))
                         y2 = max(0, min(coords[3], frame_h - 1))
-                        if x2 <= x1 or y2 <= y1:
+                        if x2 - x1 < 15 or y2 - y1 < 15:
                             continue
-                        box = (x1, y1, x2, y2)
+                        raw_objects.append((cls_id, conf, (x1, y1, x2, y2)))
 
-                        if cls_id == PERSON_CLASS and confidence >= PERSON_CONFIDENCE:
-                            track_id = int(detection.id[0].item()) if detection.id is not None else None
-                            person_detections.append((track_id, confidence, box))
-                        elif cls_id in DESK_ITEM_CLASSES and confidence >= 0.25:
-                            desk_item_detections.append((cls_id, confidence, box))
-                        elif cls_id == PHONE_CLASS and confidence >= PHONE_CONFIDENCE:
-                            raw_phone_candidates.append((confidence, box))
+                # Process objects with trained classifier
+                annotated_objects = []
+                confirmed_phones = []
 
-                # Filter phone candidates
-                phone_detections = []
-                for confidence, box in raw_phone_candidates:
-                    overlaps_desk = any(box_iou(box, d_box) > 0.15 for _, _, d_box in desk_item_detections)
-                    if overlaps_desk:
+                for cls_id, conf, box in raw_objects:
+                    x1, y1, x2, y2 = box
+                    crop = frame[y1:y2, x1:x2]
+                    
+                    if cls_id == PERSON_CLASS:
+                        continue  # Handled robustly by pose engine
+
+                    # If standard detector detected mouse, laptop, keyboard:
+                    if cls_id in DESK_ITEM_CLASSES and cls_id != PHONE_CLASS:
+                        name = DESK_ITEM_CLASSES[cls_id]
+                        annotated_objects.append({
+                            "box": box,
+                            "label": f"{name} (OK)",
+                            "color": (0, 255, 128),
+                            "is_phone": False,
+                            "is_violation": False
+                        })
                         continue
-                    crop = frame[box[1]:box[3], box[0]:box[2]]
-                    if is_valid_phone_candidate(box, frame_w, frame_h, crop):
-                        phone_detections.append((confidence, box))
 
-                # Assign stable person slots (Person_1, etc.)
-                assigned_people = self.assign_person_slots(person_detections, now)
+                    # If detected as potential cell phone:
+                    if cls_id == PHONE_CLASS:
+                        pred_class = "cell_phone"
+                        pred_conf = conf
 
-                # Head pose analysis on primary person
-                gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if (self.enable_head_pose and self.face_cascade) else None
+                        # Pass crop through specialized classifier if available
+                        if classifier_model is not None and crop.size > 0:
+                            cls_res = classifier_model(crop, verbose=False)[0]
+                            pred_class = classifier_model.names[cls_res.probs.top1]
+                            pred_conf = float(cls_res.probs.top1conf)
+
+                        # Decision based on trained classifier:
+                        if pred_class == "cell_phone" and pred_conf >= 0.60:
+                            annotated_objects.append({
+                                "box": box,
+                                "label": f"SMARTPHONE ({int(pred_conf*100)}%)",
+                                "color": (0, 0, 255),
+                                "is_phone": True,
+                                "is_violation": True
+                            })
+                            confirmed_phones.append((pred_conf, box))
+
+                        elif pred_class == "packaging_box":
+                            annotated_objects.append({
+                                "box": box,
+                                "label": "BOX / PACKAGE (OK)",
+                                "color": (0, 255, 180),
+                                "is_phone": False,
+                                "is_violation": False
+                            })
+
+                        elif pred_class == "pen_stationery":
+                            annotated_objects.append({
+                                "box": box,
+                                "label": "PEN / STATIONERY (OK)",
+                                "color": (0, 255, 128),
+                                "is_phone": False,
+                                "is_violation": False
+                            })
+
+                        elif pred_class == "book_notes":
+                            annotated_objects.append({
+                                "box": box,
+                                "label": "NOTES / BOOK (REVIEW)",
+                                "color": (0, 180, 255),
+                                "is_phone": False,
+                                "is_violation": True
+                            })
+
+                        elif pred_class == "mouse_peripheral":
+                            annotated_objects.append({
+                                "box": box,
+                                "label": "MOUSE (OK)",
+                                "color": (0, 255, 128),
+                                "is_phone": False,
+                                "is_violation": False
+                            })
+
+                # -----------------------------------------------------------
+                # 3. Person Action Aggregation & Candidate Tracking
+                # -----------------------------------------------------------
                 processed_people = []
+                num_candidates = len(skeleton_people)
 
-                for user_id, person_conf, person_box in assigned_people:
+                for idx, sk in enumerate(skeleton_people):
+                    user_id = f"Person_{idx + 1}"
+                    p_box = sk["box"]
+                    gaze = sk["gaze"]
+                    actions = sk["actions"]
+
+                    if user_id not in self.person_states:
+                        self.person_states[user_id] = {
+                            "phone_history": deque(maxlen=PHONE_HISTORY_SIZE),
+                            "phone_active": False,
+                            "phone_clear_frames": 0,
+                            "away_start_time": None,
+                            "away_duration": 0.0,
+                            "score": 0.0,
+                            "score_time": now,
+                            "last_event_time": 0.0
+                        }
+
                     state = self.person_states[user_id]
                     elapsed = max(0.0, now - state["score_time"])
                     state["score"] = max(0.0, state["score"] - elapsed * 0.4)
                     state["score_time"] = now
 
                     # Phone proximity check
-                    phone_candidate = any(
-                        phone_near_person(ph_box, person_box)
-                        for _, ph_box in phone_detections
-                    )
-                    state["phone_history"].append(phone_candidate)
+                    phone_near = any(phone_near_person(ph_box, p_box) for _, ph_box in confirmed_phones)
+                    state["phone_history"].append(phone_near)
                     hits = sum(state["phone_history"])
 
-                    if phone_candidate:
+                    if phone_near:
                         state["phone_clear_frames"] = 0
                     else:
                         state["phone_clear_frames"] += 1
 
-                    # Trigger candidate phone event after temporal consistency checks
+                    # Trigger candidate phone event after temporal consistency
                     if hits >= PHONE_HITS_REQUIRED and not state["phone_active"]:
                         state["phone_active"] = True
                         if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
-                            state["score"] = min(100.0, state["score"] + 25.0)
+                            state["score"] = min(100.0, state["score"] + 30.0)
                             state["last_event_time"] = now
                             self.send_event(user_id, "PHONE OBSERVED - REVIEW", state["score"], frame.copy())
-                            logger.info("Triggered review event for %s (score=%d)", user_id, round(state["score"]))
+                            logger.info("Triggered phone review event for %s (score=%d)", user_id, round(state["score"]))
 
                     if state["phone_active"] and state["phone_clear_frames"] >= PHONE_CLEAR_FRAMES:
                         state["phone_active"] = False
                         state["phone_history"].clear()
 
-                    # Facial orientation
-                    pose = "FORWARD"
-                    if self.enable_head_pose and self.face_cascade and gray_frame is not None:
-                        px1, py1, px2, py2 = person_box
-                        head_h = max(25, int((py2 - py1) * 0.42))
-                        head_roi = gray_frame[py1 : py1 + head_h, px1 : px2]
-                        if head_roi.shape[0] >= 30 and head_roi.shape[1] >= 30:
-                            front_faces = self.face_cascade.detectMultiScale(
-                                head_roi, scaleFactor=1.15, minNeighbors=3, minSize=(25, 25)
-                            )
-                            if len(front_faces) > 0:
-                                pose = "FORWARD"
-                                state["away_start_time"] = None
-                                state["away_duration"] = 0.0
-                            elif self.profile_cascade:
-                                prof_faces = self.profile_cascade.detectMultiScale(
-                                    head_roi, scaleFactor=1.15, minNeighbors=3, minSize=(25, 25)
-                                )
-                                prof_faces_flip = self.profile_cascade.detectMultiScale(
-                                    cv2.flip(head_roi, 1), scaleFactor=1.15, minNeighbors=3, minSize=(25, 25)
-                                )
-                                if len(prof_faces) > 0 or len(prof_faces_flip) > 0:
-                                    pose = "LOOKING ASIDE"
-                                    if state["away_start_time"] is None:
-                                        state["away_start_time"] = now
-                                    state["away_duration"] = now - state["away_start_time"]
-                                else:
-                                    pose = "OCCLUDED"
-                                    state["away_start_time"] = None
-                                    state["away_duration"] = 0.0
+                    # Head turned / Looking away tracking
+                    if gaze in ("LOOKING_LEFT", "LOOKING_RIGHT"):
+                        if state["away_start_time"] is None:
+                            state["away_start_time"] = now
+                        state["away_duration"] = now - state["away_start_time"]
+                    else:
+                        state["away_start_time"] = None
+                        state["away_duration"] = 0.0
 
-                    state["head_pose"] = pose
-
-                    if state.get("away_duration", 0.0) >= 3.0:
+                    if state["away_duration"] >= 3.0:
                         if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
                             state["score"] = min(100.0, state["score"] + 20.0)
                             state["last_event_time"] = now
                             self.send_event(user_id, "PERSISTENT HEAD TURN - REVIEW", state["score"], frame.copy())
-                            logger.info("Triggered head turn event for %s (away duration: %.1fs)", user_id, state["away_duration"])
+                            logger.info("Triggered head turn event for %s (away: %.1fs)", user_id, state["away_duration"])
 
+                    # Determine descriptive action status and visual color
                     if state["phone_active"]:
-                        status, color = "PHONE OBSERVED - REVIEW", (0, 0, 255)
-                    elif state.get("away_duration", 0.0) >= 3.0:
-                        status, color = "PERSISTENT HEAD TURN - REVIEW", (0, 140, 255)
-                    elif state.get("away_duration", 0.0) >= 1.0:
-                        status, color = "HEAD TURNED / ASIDE", (0, 200, 255)
-                    elif phone_candidate or hits > 0:
-                        status, color = "CHECKING OBJECT", (0, 165, 255)
-                    elif phone_detections:
-                        status, color = "OBJECT DETECTED - REVIEW", (255, 180, 0)
+                        status = "VIOLATION: PHONE CONFIRMED"
+                        color = (0, 0, 255)
+                    elif "HAND_TO_EAR" in actions:
+                        status = "SUSPICIOUS: HAND TO EAR (PHONE CALL)"
+                        color = (0, 100, 255)
+                    elif state["away_duration"] >= 3.0:
+                        status = f"SUSPICIOUS: {gaze} (>3s)"
+                        color = (0, 140, 255)
+                    elif state["away_duration"] >= 1.0:
+                        status = f"LOOKING AWAY ({gaze})"
+                        color = (0, 200, 255)
+                    elif gaze == "LOOKING_DOWN":
+                        status = "LOOKING DOWN (DESK / LAP)"
+                        color = (0, 220, 255)
+                    elif "HAND_RAISED" in actions:
+                        status = "HAND RAISED"
+                        color = (180, 220, 100)
                     else:
-                        status = "MONITORING - ATTENTIVE" if pose == "FORWARD" else f"MONITORING - {pose}"
-                        color = (180, 180, 180) if pose == "FORWARD" else (0, 220, 255)
+                        status = "ATTENTIVE (FACING SCREEN)"
+                        color = (180, 180, 180)
 
-                    state["status"] = status
+                    # Multi-person alert
+                    if num_candidates > 1 and idx > 0:
+                        status = "UNAUTHORIZED PERSON IN VIEW"
+                        color = (0, 0, 255)
+
                     processed_people.append({
                         "user_id": user_id,
-                        "box": person_box,
+                        "box": p_box,
                         "status": status,
                         "color": color,
                         "score": round(state["score"]),
                         "phone_confirmed": bool(state["phone_active"]),
-                        "phone_candidate": bool(phone_candidate),
-                        "head_pose": pose,
+                        "head_pose": gaze,
+                        "actions": actions,
                         "away_duration": round(state.get("away_duration", 0.0), 1),
-                        "person_confidence": round(person_conf, 3)
+                        "person_confidence": round(sk["conf"], 3)
                     })
 
-                # Publish detection snapshot atomically
+                # Atomically publish detection snapshot
                 with self.detection_lock:
                     self.latest_people = processed_people
-                    self.latest_phones = phone_detections
-                    self.latest_desk_items = desk_item_detections
+                    self.latest_annotated_objects = annotated_objects
                     self.inference_fps = 1.0 / max(0.001, time.monotonic() - now)
 
             except Exception as exc:
@@ -599,7 +647,6 @@ class GuardianMonitor:
         logger.info("Initializing AI Guardian Monitor...")
         logger.info("Session ID:  %s", self.session_id)
         logger.info("Server URL:  %s", self.server_url)
-        logger.info("Model File:  %s", self.model_path)
 
         # 1. Start background network thread
         self.start_network_thread()
@@ -654,30 +701,29 @@ class GuardianMonitor:
                 # Fetch latest detection results atomically
                 with self.detection_lock:
                     people = list(self.latest_people)
-                    phones = list(self.latest_phones)
-                    desk_items = list(self.latest_desk_items)
+                    objects = list(self.latest_annotated_objects)
 
-                # Render recognized legitimate desk items (green border: DESK ITEM (OK))
-                for cls_id, confidence, (dx1, dy1, dx2, dy2) in desk_items:
-                    name = DESK_ITEM_CLASSES.get(cls_id, "DESK ITEM")
-                    cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), (0, 255, 128), 1)
-                    cv2.putText(frame, f"{name} (OK)", (dx1, max(16, dy1 - 4)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (0, 255, 128), 1, cv2.LINE_AA)
-
-                # Render confirmed phone candidate annotations
-                for confidence, (px1, py1, px2, py2) in phones:
-                    cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 165, 255), 2)
-                    cv2.putText(frame, f"PHONE? {confidence:.2f}", (px1, max(18, py1 - 6)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 165, 255), 2, cv2.LINE_AA)
+                # Render classified objects (pens, boxes, mice, phones)
+                for obj in objects:
+                    ox1, oy1, ox2, oy2 = obj["box"]
+                    color = obj["color"]
+                    label = obj["label"]
+                    cv2.rectangle(frame, (ox1, oy1), (ox2, oy2), color, 2)
+                    cv2.putText(frame, label, (ox1, max(16, oy1 - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.44, color, 2, cv2.LINE_AA)
 
                 # Render people bounding boxes & state
+                if not people:
+                    cv2.putText(frame, "CANDIDATE ABSENT - EMPTY SEAT", (frame_w // 4, frame_h // 2),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.70, (0, 100, 255), 2, cv2.LINE_AA)
+
                 for p in people:
                     bx1, by1, bx2, by2 = p["box"]
                     color = p["color"]
                     cv2.rectangle(frame, (bx1, by1), (bx2, by2), color, 2)
                     label = f"{p['user_id']} | {p['status']} | Score: {p['score']}/100"
                     cv2.putText(frame, label, (bx1, max(22, by1 - 8)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 2, cv2.LINE_AA)
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 2, cv2.LINE_AA)
 
                 # Display FPS calculation
                 elapsed_fps = now - fps_start
@@ -688,9 +734,10 @@ class GuardianMonitor:
 
                 # Header Overlay
                 cv2.rectangle(frame, (0, 0), (frame_w, 36), (20, 20, 25), -1)
+                active_phones = sum(1 for o in objects if o.get("is_phone"))
                 header = (
                     f"AI GUARDIAN | Session: {self.session_id} | People: {len(people)} | "
-                    f"Phones: {len(phones)} | FPS: {display_fps:.1f} (0-Lag) | Q: Exit"
+                    f"Phones: {active_phones} | FPS: {display_fps:.1f} | Q: Exit"
                 )
                 cv2.putText(frame, header, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2, cv2.LINE_AA)
 
@@ -729,10 +776,9 @@ def parse_args():
     parser.add_argument("--session", "-s", default="", help="Monitoring Session ID (e.g. EXAM_101)")
     parser.add_argument("--server", default=DEFAULT_SERVER_URL, help="Server API base URL")
     parser.add_argument("--camera", "-c", type=int, default=DEFAULT_CAMERA_INDEX, help="Camera device index")
-    parser.add_argument("--model", "-m", default=DEFAULT_MODEL_PATH, help="Path to YOLO weights (.pt)")
+    parser.add_argument("--model", "-m", default=DETECTOR_MODEL_PATH, help="Path to YOLO weights (.pt)")
     parser.add_argument("--headless", action="store_true", help="Run without opening GUI preview window")
     parser.add_argument("--test-frames", type=int, default=0, help="Run for N frames and exit (for testing)")
-    parser.add_argument("--no-head-pose", action="store_true", help="Disable facial orientation / head-pose checking")
     return parser.parse_args()
 
 
@@ -754,7 +800,6 @@ if __name__ == "__main__":
         camera_index=args.camera,
         model_path=args.model,
         headless=args.headless,
-        test_frames=args.test_frames,
-        enable_head_pose=not args.no_head_pose
+        test_frames=args.test_frames
     )
     monitor.run()

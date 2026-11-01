@@ -35,7 +35,11 @@ ehthumbs.db
 Desktop.ini
 .DS_Store
 
-# Temporary / Scratch Files
-scratch/
+# Training artifacts & runs
+datasets/
+runs/
 *.log
+scratch/
 yolov8s.pt
+yolov8n-cls.pt
+yolov8n-pose.pt
