@@ -184,6 +184,7 @@ class GuardianMonitor:
         self.camera_index = camera_index
         self.model_path = model_path
         self.pose_model_path = POSE_MODEL_PATH
+        self.classifier_model_path = CLASSIFIER_MODEL_PATH
         self.classifier_path = CLASSIFIER_MODEL_PATH
         self.headless = headless
         self.test_frames = test_frames
@@ -411,7 +412,8 @@ class GuardianMonitor:
                                 "box": (x1, y1, x2, y2),
                                 "conf": conf,
                                 "gaze": gaze,
-                                "actions": actions
+                                "actions": actions,
+                                "k_data": k_data
                             })
 
                 # Sort skeletons so primary candidate (center, largest) is first
@@ -427,6 +429,23 @@ class GuardianMonitor:
                 # 2. Object Detection & Fine-Grained Classifier
                 # -----------------------------------------------------------
                 det_res = det_model(frame, imgsz=INFERENCE_SIZE, conf=0.25, classes=TARGET_CLASSES, verbose=False)[0]
+
+                # Fallback to detector for candidate presence if pose didn't catch the person
+                if not skeleton_people and det_res.boxes is not None:
+                    for d in det_res.boxes:
+                        if int(d.cls[0].item()) == PERSON_CLASS and float(d.conf[0].item()) >= 0.35:
+                            coords = [int(v) for v in d.xyxy[0].tolist()]
+                            x1 = max(0, min(coords[0], frame_w - 1))
+                            y1 = max(0, min(coords[1], frame_h - 1))
+                            x2 = max(0, min(coords[2], frame_w - 1))
+                            y2 = max(0, min(coords[3], frame_h - 1))
+                            skeleton_people.append({
+                                "box": (x1, y1, x2, y2),
+                                "conf": float(d.conf[0].item()),
+                                "gaze": "FACING_SCREEN",
+                                "actions": ["ATTENTIVE"],
+                                "k_data": None
+                            })
 
                 raw_objects = []
                 if det_res.boxes is not None:
@@ -522,6 +541,55 @@ class GuardianMonitor:
                                 "is_phone": False,
                                 "is_violation": False
                             })
+
+                # 2b. High-Accuracy Hand ROI Inspection via Trained Classifier
+                if classifier_model is not None:
+                    for sk in skeleton_people:
+                        k_data = sk.get("k_data")
+                        if k_data is None:
+                            continue
+                        for w_idx in (9, 10):  # Left & right wrists
+                            wx, wy, w_conf = k_data[w_idx]
+                            if w_conf >= 0.12:
+                                hx1 = max(0, int(wx - 75))
+                                hy1 = max(0, int(wy - 95))
+                                hx2 = min(frame_w, int(wx + 75))
+                                hy2 = min(frame_h, int(wy + 95))
+                                if (hx2 - hx1) < 20 or (hy2 - hy1) < 20:
+                                    continue
+                                h_box = (hx1, hy1, hx2, hy2)
+                                if any(box_iou(h_box, o["box"]) > 0.35 for o in annotated_objects):
+                                    continue
+                                hand_crop = frame[hy1:hy2, hx1:hx2]
+                                if hand_crop.size > 0:
+                                    c_res = classifier_model(hand_crop, verbose=False)[0]
+                                    c_name = classifier_model.names[c_res.probs.top1]
+                                    c_conf = float(c_res.probs.top1conf)
+                                    if c_name == "cell_phone" and c_conf >= 0.75:
+                                        annotated_objects.append({
+                                            "box": h_box,
+                                            "label": f"SMARTPHONE ({int(c_conf*100)}%)",
+                                            "color": (0, 0, 255),
+                                            "is_phone": True,
+                                            "is_violation": True
+                                        })
+                                        confirmed_phones.append((c_conf, h_box))
+                                    elif c_name == "pen_stationery" and c_conf >= 0.75:
+                                        annotated_objects.append({
+                                            "box": h_box,
+                                            "label": "PEN / STATIONERY (OK)",
+                                            "color": (0, 255, 128),
+                                            "is_phone": False,
+                                            "is_violation": False
+                                        })
+                                    elif c_name == "packaging_box" and c_conf >= 0.80:
+                                        annotated_objects.append({
+                                            "box": h_box,
+                                            "label": "BOX / PACKAGE (OK)",
+                                            "color": (0, 255, 180),
+                                            "is_phone": False,
+                                            "is_violation": False
+                                        })
 
                 # -----------------------------------------------------------
                 # 3. Person Action Aggregation & Candidate Tracking
@@ -693,6 +761,7 @@ class GuardianMonitor:
                     if not ok or frame is None:
                         time.sleep(0.005)
                         continue
+                    time.sleep(0.012)
 
                 display_frame_count += 1
                 now = time.monotonic()
