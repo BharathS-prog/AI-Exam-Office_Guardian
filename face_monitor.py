@@ -31,7 +31,7 @@ import requests
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_SERVER_URL = os.environ.get("GUARDIAN_SERVER", "http://127.0.0.1:5000")
-DETECTOR_MODEL_PATH = str(BASE_DIR / "yolov8n.pt")
+DETECTOR_MODEL_PATH = str(BASE_DIR / "yolov8s.pt") if (BASE_DIR / "yolov8s.pt").is_file() else str(BASE_DIR / "yolov8n.pt")
 POSE_MODEL_PATH = str(BASE_DIR / "yolov8n-pose.pt")
 CLASSIFIER_MODEL_PATH = str(BASE_DIR / "guardian_classifier.pt")
 DEFAULT_CAMERA_INDEX = int(os.environ.get("GUARDIAN_CAMERA", 0))
@@ -326,13 +326,22 @@ class GuardianMonitor:
                             actions.append("HAND_TO_EAR")
                             break
 
-        # 3. Hand Raised in front of chest / face (holding object)
+        # 3. Hand Raised in front of chest / face
         if l_sh[2] > 0.25 and r_sh[2] > 0.25:
             sh_y = (l_sh[1] + r_sh[1]) / 2
             for wr in [l_wr, r_wr]:
                 if wr[2] > 0.25 and wr[1] < sh_y + 35:
                     actions.append("HAND_RAISED")
                     break
+
+        # 4. Hand covering face / mouth / chin
+        if nose[2] > 0.20:
+            for wr in [l_wr, r_wr]:
+                if wr[2] > 0.20:
+                    dist_nose = np.hypot(nose[0] - wr[0], nose[1] - wr[1])
+                    if dist_nose < 85:
+                        actions.append("HAND_COVERING_FACE")
+                        break
 
         return gaze_state, actions
 
@@ -542,55 +551,6 @@ class GuardianMonitor:
                                 "is_violation": False
                             })
 
-                # 2b. High-Accuracy Hand ROI Inspection via Trained Classifier
-                if classifier_model is not None:
-                    for sk in skeleton_people:
-                        k_data = sk.get("k_data")
-                        if k_data is None:
-                            continue
-                        for w_idx in (9, 10):  # Left & right wrists
-                            wx, wy, w_conf = k_data[w_idx]
-                            if w_conf >= 0.12:
-                                hx1 = max(0, int(wx - 75))
-                                hy1 = max(0, int(wy - 95))
-                                hx2 = min(frame_w, int(wx + 75))
-                                hy2 = min(frame_h, int(wy + 95))
-                                if (hx2 - hx1) < 20 or (hy2 - hy1) < 20:
-                                    continue
-                                h_box = (hx1, hy1, hx2, hy2)
-                                if any(box_iou(h_box, o["box"]) > 0.35 for o in annotated_objects):
-                                    continue
-                                hand_crop = frame[hy1:hy2, hx1:hx2]
-                                if hand_crop.size > 0:
-                                    c_res = classifier_model(hand_crop, verbose=False)[0]
-                                    c_name = classifier_model.names[c_res.probs.top1]
-                                    c_conf = float(c_res.probs.top1conf)
-                                    if c_name == "cell_phone" and c_conf >= 0.75:
-                                        annotated_objects.append({
-                                            "box": h_box,
-                                            "label": f"SMARTPHONE ({int(c_conf*100)}%)",
-                                            "color": (0, 0, 255),
-                                            "is_phone": True,
-                                            "is_violation": True
-                                        })
-                                        confirmed_phones.append((c_conf, h_box))
-                                    elif c_name == "pen_stationery" and c_conf >= 0.75:
-                                        annotated_objects.append({
-                                            "box": h_box,
-                                            "label": "PEN / STATIONERY (OK)",
-                                            "color": (0, 255, 128),
-                                            "is_phone": False,
-                                            "is_violation": False
-                                        })
-                                    elif c_name == "packaging_box" and c_conf >= 0.80:
-                                        annotated_objects.append({
-                                            "box": h_box,
-                                            "label": "BOX / PACKAGE (OK)",
-                                            "color": (0, 255, 180),
-                                            "is_phone": False,
-                                            "is_violation": False
-                                        })
-
                 # -----------------------------------------------------------
                 # 3. Person Action Aggregation & Candidate Tracking
                 # -----------------------------------------------------------
@@ -675,6 +635,9 @@ class GuardianMonitor:
                     elif gaze == "LOOKING_DOWN":
                         status = "LOOKING DOWN (DESK / LAP)"
                         color = (0, 220, 255)
+                    elif "HAND_COVERING_FACE" in actions:
+                        status = "HAND COVERING FACE / RESTING"
+                        color = (180, 220, 100)
                     elif "HAND_RAISED" in actions:
                         status = "HAND RAISED"
                         color = (180, 220, 100)
