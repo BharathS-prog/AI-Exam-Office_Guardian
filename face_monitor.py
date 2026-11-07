@@ -3,10 +3,12 @@ import sys
 import time
 import queue
 import base64
+import atexit
 import argparse
 import logging
 import threading
 import subprocess
+import webbrowser
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +37,65 @@ DETECTOR_MODEL_PATH = str(BASE_DIR / "yolov8s.pt") if (BASE_DIR / "yolov8s.pt").
 POSE_MODEL_PATH = str(BASE_DIR / "yolov8n-pose.pt")
 CLASSIFIER_MODEL_PATH = str(BASE_DIR / "guardian_classifier.pt")
 DEFAULT_CAMERA_INDEX = int(os.environ.get("GUARDIAN_CAMERA", 0))
+
+def ensure_backend_server(server_url=DEFAULT_SERVER_URL):
+    """
+    Guarantees the backend server and web dashboard are active.
+    If http://127.0.0.1:5000 is not running, launches server.py in background.
+    """
+    clean_url = server_url.rstrip("/")
+    try:
+        resp = requests.get(f"{clean_url}/health", timeout=0.8)
+        if resp.status_code == 200:
+            logger.info("[Backend] Server verified online and healthy at %s", clean_url)
+            return None
+    except Exception:
+        pass
+
+    logger.info("[Backend] Server not detected at %s. Launching Guardian Server (server.py)...", clean_url)
+    py_exec = str(VENV_PYTHON) if VENV_PYTHON.is_file() else sys.executable
+    server_script = str(BASE_DIR / "server.py")
+    
+    try:
+        server_proc = subprocess.Popen(
+            [py_exec, server_script],
+            cwd=str(BASE_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+    except Exception as exc:
+        logger.warning("[Backend] Could not spawn background server: %s", exc)
+        return None
+
+    # Wait up to 5 seconds for health endpoint
+    online = False
+    for _ in range(12):
+        time.sleep(0.4)
+        try:
+            r = requests.get(f"{clean_url}/health", timeout=0.8)
+            if r.status_code == 200:
+                online = True
+                break
+        except Exception:
+            continue
+
+    if online:
+        logger.info("[Backend] Server successfully started and responsive at %s", clean_url)
+    else:
+        logger.warning("[Backend] Server process started (PID %d), proceeding...", server_proc.pid)
+
+    def cleanup_server():
+        try:
+            server_proc.terminate()
+            server_proc.wait(timeout=2)
+        except Exception:
+            try:
+                server_proc.kill()
+            except Exception:
+                pass
+
+    atexit.register(cleanup_server)
+    return server_proc
 
 # COCO Model Class IDs
 PERSON_CLASS = 0
@@ -107,9 +168,8 @@ def phone_near_person(phone_box, person_box):
 
 class ThreadedCamera:
     """
-    High-performance zero-latency video grabber.
-    Continuously drains DirectShow frame buffers in a dedicated daemon thread
-    so that read() always returns the instantaneous real-time camera frame.
+    High-performance zero-latency video grabber with multi-backend & multi-device fallback.
+    Automatically handles DirectShow, MSMF, and standard backends to prevent black frames.
     """
     def __init__(self, src=0, width=640, height=480):
         self.src = src
@@ -120,22 +180,106 @@ class ThreadedCamera:
         self.frame = None
         self.lock = threading.Lock()
         self.thread = None
+        self.backend_name = "UNKNOWN"
+        self.is_black_screen = False
 
+        self._open_best_camera(self.src)
+
+    def _open_best_camera(self, target_index):
+        candidates = []
         if os.name == "nt":
-            self.cap = cv2.VideoCapture(self.src, cv2.CAP_DSHOW)
-            if not self.cap.isOpened():
-                self.cap.release()
-                self.cap = cv2.VideoCapture(self.src)
+            candidates.append((target_index, cv2.CAP_DSHOW, f"DSHOW-CAM{target_index}"))
+            candidates.append((target_index, cv2.CAP_MSMF, f"MSMF-CAM{target_index}"))
+            candidates.append((target_index, cv2.CAP_ANY, f"DEFAULT-CAM{target_index}"))
+            for alt in (0, 1, 2):
+                if alt != target_index:
+                    candidates.append((alt, cv2.CAP_DSHOW, f"DSHOW-CAM{alt}"))
+                    candidates.append((alt, cv2.CAP_MSMF, f"MSMF-CAM{alt}"))
+                    candidates.append((alt, cv2.CAP_ANY, f"DEFAULT-CAM{alt}"))
         else:
-            self.cap = cv2.VideoCapture(self.src)
+            candidates.append((target_index, cv2.CAP_ANY, f"DEFAULT-CAM{target_index}"))
+            for alt in (0, 1, 2):
+                if alt != target_index:
+                    candidates.append((alt, cv2.CAP_ANY, f"DEFAULT-CAM{alt}"))
 
-        if self.cap and self.cap.isOpened():
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            ok, initial_frame = self.cap.read()
-            if ok and initial_frame is not None:
-                self.frame = initial_frame
+        best_cap = None
+        best_frame = None
+        best_mean = -1.0
+        best_name = "NONE"
+        best_idx = target_index
+
+        for dev_idx, backend, name in candidates:
+            try:
+                cap = cv2.VideoCapture(dev_idx, backend)
+                if not cap.isOpened():
+                    cap.release()
+                    continue
+
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+                if os.name == "nt":
+                    try:
+                        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+                    except Exception:
+                        pass
+
+                sample_frame = None
+                sample_mean = 0.0
+                for _ in range(5):
+                    ok, f = cap.read()
+                    if ok and f is not None:
+                        sample_frame = f
+                        sample_mean = float(np.mean(f))
+                        if sample_mean > 3.0:
+                            break
+                    time.sleep(0.02)
+
+                if sample_frame is not None:
+                    if sample_mean > 3.0:
+                        logger.info("[Camera] Connected to Camera %d using %s (brightness: %.1f)", dev_idx, name, sample_mean)
+                        self.cap = cap
+                        self.frame = sample_frame
+                        self.backend_name = name
+                        self.src = dev_idx
+                        self.is_black_screen = False
+                        return True
+                    elif best_cap is None or sample_mean > best_mean:
+                        if best_cap:
+                            best_cap.release()
+                        best_cap = cap
+                        best_frame = sample_frame
+                        best_mean = sample_mean
+                        best_name = name
+                        best_idx = dev_idx
+                        continue
+
+                cap.release()
+            except Exception as e:
+                logger.debug("Failed opening candidate %s: %s", name, e)
+
+        if best_cap is not None:
+            self.cap = best_cap
+            self.frame = best_frame
+            self.backend_name = best_name
+            self.src = best_idx
+            self.is_black_screen = (best_mean <= 3.0)
+            logger.info("[Camera] Using Camera %d with %s (brightness: %.1f)", best_idx, best_name, best_mean)
+            return True
+
+        logger.warning("[Camera] No functional camera device detected across backends.")
+        return False
+
+    def switch_next_camera(self):
+        next_idx = (self.src + 1) % 3
+        logger.info("[Camera] Switching to camera index %d...", next_idx)
+        was_running = self.running
+        self.release()
+        self.frame = None
+        self._open_best_camera(next_idx)
+        if was_running:
+            self.start()
 
     def start(self):
         if not self.cap or not self.cap.isOpened():
@@ -146,9 +290,17 @@ class ThreadedCamera:
         return True
 
     def _capture_worker(self):
+        consecutive_black = 0
         while self.running and self.cap and self.cap.isOpened():
             ok, frame = self.cap.read()
             if ok and frame is not None:
+                b_val = float(np.mean(frame))
+                if b_val < 3.0:
+                    consecutive_black += 1
+                else:
+                    consecutive_black = 0
+                self.is_black_screen = (consecutive_black >= 8)
+
                 with self.lock:
                     self.frame = frame
             else:
@@ -326,6 +478,7 @@ class GuardianMonitor:
                             actions.append("HAND_TO_EAR")
                             break
 
+        # 3. Hand Raised in front of chest / face (holding object)
         # 3. Hand Raised in front of chest / face
         if l_sh[2] > 0.25 and r_sh[2] > 0.25:
             sh_y = (l_sh[1] + r_sh[1]) / 2
@@ -551,6 +704,55 @@ class GuardianMonitor:
                                 "is_violation": False
                             })
 
+                # 2b. High-Accuracy Hand ROI Inspection via Trained Classifier
+                if classifier_model is not None:
+                    for sk in skeleton_people:
+                        k_data = sk.get("k_data")
+                        if k_data is None:
+                            continue
+                        for w_idx in (9, 10):  # Left & right wrists
+                            wx, wy, w_conf = k_data[w_idx]
+                            if w_conf >= 0.12:
+                                hx1 = max(0, int(wx - 75))
+                                hy1 = max(0, int(wy - 95))
+                                hx2 = min(frame_w, int(wx + 75))
+                                hy2 = min(frame_h, int(wy + 95))
+                                if (hx2 - hx1) < 20 or (hy2 - hy1) < 20:
+                                    continue
+                                h_box = (hx1, hy1, hx2, hy2)
+                                if any(box_iou(h_box, o["box"]) > 0.35 for o in annotated_objects):
+                                    continue
+                                hand_crop = frame[hy1:hy2, hx1:hx2]
+                                if hand_crop.size > 0:
+                                    c_res = classifier_model(hand_crop, verbose=False)[0]
+                                    c_name = classifier_model.names[c_res.probs.top1]
+                                    c_conf = float(c_res.probs.top1conf)
+                                    if c_name == "cell_phone" and c_conf >= 0.75:
+                                        annotated_objects.append({
+                                            "box": h_box,
+                                            "label": f"SMARTPHONE ({int(c_conf*100)}%)",
+                                            "color": (0, 0, 255),
+                                            "is_phone": True,
+                                            "is_violation": True
+                                        })
+                                        confirmed_phones.append((c_conf, h_box))
+                                    elif c_name == "pen_stationery" and c_conf >= 0.75:
+                                        annotated_objects.append({
+                                            "box": h_box,
+                                            "label": "PEN / STATIONERY (OK)",
+                                            "color": (0, 255, 128),
+                                            "is_phone": False,
+                                            "is_violation": False
+                                        })
+                                    elif c_name == "packaging_box" and c_conf >= 0.80:
+                                        annotated_objects.append({
+                                            "box": h_box,
+                                            "label": "BOX / PACKAGE (OK)",
+                                            "color": (0, 255, 180),
+                                            "is_phone": False,
+                                            "is_violation": False
+                                        })
+
                 # -----------------------------------------------------------
                 # 3. Person Action Aggregation & Candidate Tracking
                 # -----------------------------------------------------------
@@ -679,10 +881,28 @@ class GuardianMonitor:
         logger.info("Session ID:  %s", self.session_id)
         logger.info("Server URL:  %s", self.server_url)
 
-        # 1. Start background network thread
+        # 1. Guarantee backend server is running and dashboard is active
+        ensure_backend_server(self.server_url)
+
+        # 2. Print dashboard banner and open in default browser
+        clean_url = self.server_url.rstrip("/")
+        print("\n" + "=" * 65)
+        print("   AI EXAM & OFFICE GUARDIAN - ENTERPRISE MONITOR")
+        print(f"   Dashboard URL:  {clean_url}/")
+        print(f"   Session ID:     {self.session_id}")
+        print("   Shortcuts:      'Q': Exit  |  'C': Switch Camera  |  'D': Open Dashboard")
+        print("=" * 65 + "\n")
+
+        if not self.headless and not self.test_frames:
+            try:
+                webbrowser.open(f"{clean_url}/")
+            except Exception:
+                pass
+
+        # 3. Start background network thread
         self.start_network_thread()
 
-        # 2. Open Zero-Lag Threaded Video Capture
+        # 4. Open Zero-Lag Threaded Video Capture
         self.running = True
         self.simulating = False
         self.cam = ThreadedCamera(self.camera_index, CAMERA_WIDTH, CAMERA_HEIGHT)
@@ -701,11 +921,11 @@ class GuardianMonitor:
             self.cam.start()
             logger.info("Zero-Lag Threaded Camera pipeline started successfully.")
 
-        # 3. Start Asynchronous Inference Thread
+        # 5. Start Asynchronous Inference Thread
         inf_thread = threading.Thread(target=self._inference_worker, daemon=True)
         inf_thread.start()
 
-        # 4. Main GUI Display Loop (Real-Time 30+ FPS, Zero-Lag)
+        # 6. Main GUI Display Loop (Real-Time 30+ FPS, Zero-Lag)
         last_state_update = 0.0
         fps_start = time.monotonic()
         display_frame_count = 0
@@ -744,8 +964,20 @@ class GuardianMonitor:
                     cv2.putText(frame, label, (ox1, max(16, oy1 - 6)),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.44, color, 2, cv2.LINE_AA)
 
-                # Render people bounding boxes & state
-                if not people:
+                # Render people bounding boxes & state or black camera sensor alert
+                is_black = (getattr(self.cam, "is_black_screen", False) or (not self.simulating and np.mean(frame) < 3.0))
+                if is_black and not self.simulating:
+                    cv2.rectangle(frame, (15, frame_h // 4), (frame_w - 15, frame_h // 4 + 130), (10, 10, 40), -1)
+                    cv2.rectangle(frame, (15, frame_h // 4), (frame_w - 15, frame_h // 4 + 130), (0, 140, 255), 2)
+                    cv2.putText(frame, "WEBCAM SENSOR DELIVERING 0 PIXELS (BLACK)",
+                                (30, frame_h // 4 + 30), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 200, 255), 2, cv2.LINE_AA)
+                    cv2.putText(frame, "1. Open physical webcam slider / privacy shutter.",
+                                (30, frame_h // 4 + 58), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 220, 220), 1, cv2.LINE_AA)
+                    cv2.putText(frame, "2. Allow Camera access in Windows Settings > Privacy.",
+                                (30, frame_h // 4 + 82), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 220, 220), 1, cv2.LINE_AA)
+                    cv2.putText(frame, "3. Press 'C' to switch to next camera device (0/1/2).",
+                                (30, frame_h // 4 + 106), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 180), 1, cv2.LINE_AA)
+                elif not people:
                     cv2.putText(frame, "CANDIDATE ABSENT - EMPTY SEAT", (frame_w // 4, frame_h // 2),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.70, (0, 100, 255), 2, cv2.LINE_AA)
 
@@ -767,11 +999,12 @@ class GuardianMonitor:
                 # Header Overlay
                 cv2.rectangle(frame, (0, 0), (frame_w, 36), (20, 20, 25), -1)
                 active_phones = sum(1 for o in objects if o.get("is_phone"))
+                cam_label = f"Cam:{self.cam.src}" if self.cam else ""
                 header = (
                     f"AI GUARDIAN | Session: {self.session_id} | People: {len(people)} | "
-                    f"Phones: {active_phones} | FPS: {display_fps:.1f} | Q: Exit"
+                    f"Phones: {active_phones} | {cam_label} | FPS: {display_fps:.1f} | Q:Quit C:Cam D:Dash"
                 )
-                cv2.putText(frame, header, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (255, 255, 255), 2, cv2.LINE_AA)
+                cv2.putText(frame, header, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
 
                 # Send state updates periodically to dashboard (1.0s interval)
                 if now - last_state_update >= STATE_UPDATE_INTERVAL:
@@ -784,6 +1017,14 @@ class GuardianMonitor:
                     if key in (ord("q"), ord("Q"), 27):
                         logger.info("Exit requested by user ('Q' pressed).")
                         break
+                    elif key in (ord("c"), ord("C")):
+                        if self.cam:
+                            self.cam.switch_next_camera()
+                    elif key in (ord("d"), ord("D")):
+                        try:
+                            webbrowser.open(f"{clean_url}/")
+                        except Exception:
+                            pass
 
                 if self.test_frames > 0 and display_frame_count >= self.test_frames:
                     logger.info("Completed %d test frames.", self.test_frames)
