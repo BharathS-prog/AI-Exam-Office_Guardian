@@ -116,15 +116,15 @@ DESK_ITEM_CLASSES = {
 TARGET_CLASSES = [PERSON_CLASS, PHONE_CLASS, MOUSE_CLASS, REMOTE_CLASS, KEYBOARD_CLASS, LAPTOP_CLASS, BOOK_CLASS]
 
 # Detection & Verification Thresholds
-PERSON_CONFIDENCE = 0.40
-PHONE_CONFIDENCE = 0.45
+PERSON_CONFIDENCE = 0.35
+PHONE_CONFIDENCE = 0.28
 INFERENCE_SIZE = 480
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
 # Temporal Consistency Parameters
-PHONE_HISTORY_SIZE = 8
-PHONE_HITS_REQUIRED = 3
+PHONE_HISTORY_SIZE = 10
+PHONE_HITS_REQUIRED = 4
 PHONE_CLEAR_FRAMES = 10
 
 EVENT_COOLDOWN_SECONDS = 15.0
@@ -153,17 +153,64 @@ def box_iou(a, b):
     return inter / max(1, area_a + area_b - inter)
 
 
-def phone_near_person(phone_box, person_box):
-    """Visual proximity check to associate phone candidate with person."""
+def is_valid_phone_geometry(box, frame_w, frame_h):
+    """
+    Applies geometric aspect-ratio and dimension filters to reject false positives.
+    Smartphones are rectangular with aspect ratio ~1.45 to 3.2.
+    Rejects square blocks (<1.35) and razor-thin wires/pen lines (>3.3).
+    """
+    x1, y1, x2, y2 = box
+    w = max(1, x2 - x1)
+    h = max(1, y2 - y1)
+    min_dim, max_dim = min(w, h), max(w, h)
+    area = w * h
+
+    if min_dim < 24 or max_dim < 45:
+        return False, f"too_small ({min_dim}x{max_dim})"
+
+    if area > (frame_w * frame_h * 0.35):
+        return False, f"too_large (area={area})"
+
+    aspect_ratio = max_dim / min_dim
+    if aspect_ratio < 1.35 or aspect_ratio > 3.30:
+        return False, f"bad_aspect_ratio ({aspect_ratio:.2f})"
+
+    return True, "valid"
+
+
+def check_phone_association(phone_box, person_box, k_data=None):
+    """
+    Determines spatial relationship between a candidate phone and a tracked person.
+    Returns: (is_associated: bool, association_type: str, distance: float)
+    """
     px1, py1, px2, py2 = person_box
     ox1, oy1, ox2, oy2 = phone_box
     pw, ph = max(1, px2 - px1), max(1, py2 - py1)
-
     cx, cy = (ox1 + ox2) / 2, (oy1 + oy2) / 2
-    return (
-        px1 - pw * 0.30 <= cx <= px2 + pw * 0.30
-        and py1 - ph * 0.20 <= cy <= py2 + ph * 0.25
-    )
+
+    # Check keypoint proximity (wrists and head) if pose keypoints available
+    if k_data is not None and len(k_data) >= 11:
+        # 0: nose, 9: left wrist, 10: right wrist
+        for k_idx, part in [(9, "L_WRIST"), (10, "R_WRIST"), (0, "HEAD")]:
+            kx, ky, conf = k_data[k_idx]
+            if conf > 0.15:
+                dist = np.hypot(cx - kx, cy - ky)
+                if dist < 125:
+                    return True, f"HELD_NEAR_{part}", round(dist, 1)
+
+    # Check person bounding box proximity
+    in_expanded_x = (px1 - pw * 0.25 <= cx <= px2 + pw * 0.25)
+    in_expanded_y = (py1 - ph * 0.15 <= cy <= py2 + ph * 0.25)
+    
+    if in_expanded_x and in_expanded_y:
+        dist_center = np.hypot(cx - ((px1 + px2) / 2), cy - ((py1 + py2) / 2))
+        return True, "NEAR_PERSON", round(dist_center, 1)
+
+    # If below person chest line, likely on desk
+    if cy > py1 + ph * 0.50:
+        return False, "ON_DESK", -1.0
+
+    return False, "UNASSOCIATED", -1.0
 
 
 class ThreadedCamera:
@@ -330,7 +377,8 @@ class ThreadedCamera:
 class GuardianMonitor:
     def __init__(self, session_id="DEMO_SESSION", server_url=DEFAULT_SERVER_URL,
                  camera_index=DEFAULT_CAMERA_INDEX, model_path=DETECTOR_MODEL_PATH,
-                 headless=False, test_frames=0, enable_head_pose=True):
+                 headless=False, test_frames=0, enable_head_pose=True,
+                 debug=False, save_debug_frames=False, conf_threshold=PHONE_CONFIDENCE):
         self.session_id = str(session_id).strip().upper() or "DEMO_SESSION"
         self.server_url = server_url.rstrip("/")
         self.camera_index = camera_index
@@ -341,6 +389,9 @@ class GuardianMonitor:
         self.headless = headless
         self.test_frames = test_frames
         self.enable_head_pose = enable_head_pose
+        self.debug_mode = debug
+        self.save_debug_frames = save_debug_frames
+        self.conf_threshold = conf_threshold
 
         self.person_states = {}
         self.cam = None
@@ -351,7 +402,9 @@ class GuardianMonitor:
         self.detection_lock = threading.Lock()
         self.latest_people = []
         self.latest_annotated_objects = []
+        self.latest_rejections = deque(maxlen=6)
         self.inference_fps = 0.0
+        self.inference_latency_ms = 0.0
 
         # Network Queue
         self.network_queue = queue.Queue(maxsize=30)
@@ -425,6 +478,16 @@ class GuardianMonitor:
             "people": current_people
         }
         self.enqueue_network("/api/state", payload)
+
+    def save_debug_snapshot(self, frame, prefix="debug"):
+        """Saves a timestamped debug frame to evidence/debug_snapshots/."""
+        snap_dir = BASE_DIR / "evidence" / "debug_snapshots"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+        snap_path = snap_dir / f"{prefix}_{self.session_id}_{ts}.jpg"
+        cv2.imwrite(str(snap_path), frame)
+        logger.info("[Debug] Saved snapshot: %s", snap_path.name)
+        return str(snap_path)
 
     def analyze_person_skeleton(self, kps, frame_w, frame_h):
         """
@@ -648,17 +711,71 @@ class GuardianMonitor:
 
                     # If detected as potential cell phone:
                     if cls_id == PHONE_CLASS:
+                        # Stage A1: Geometry & Aspect Ratio Validation
+                        geo_ok, geo_reason = is_valid_phone_geometry(box, frame_w, frame_h)
+                        if not geo_ok:
+                            rej_msg = f"Geo Reject: {geo_reason} (conf={conf:.2f})"
+                            self.latest_rejections.append(rej_msg)
+                            if self.save_debug_frames:
+                                self.save_debug_snapshot(frame, prefix="geo_reject")
+                            continue
+
                         pred_class = "cell_phone"
                         pred_conf = conf
 
-                        # Pass crop through specialized classifier if available
+                        # Stage A2: Fine-Grained Classifier Verification
                         if classifier_model is not None and crop.size > 0:
                             cls_res = classifier_model(crop, verbose=False)[0]
                             pred_class = classifier_model.names[cls_res.probs.top1]
                             pred_conf = float(cls_res.probs.top1conf)
 
-                        # Decision based on trained classifier:
-                        if pred_class == "cell_phone" and pred_conf >= 0.60:
+                        if pred_class != "cell_phone":
+                            rej_msg = f"Classifier: {pred_class} ({int(pred_conf*100)}%)"
+                            self.latest_rejections.append(rej_msg)
+                            if pred_class == "packaging_box":
+                                annotated_objects.append({
+                                    "box": box,
+                                    "label": "BOX / PACKAGE (OK)",
+                                    "color": (0, 255, 180),
+                                    "is_phone": False,
+                                    "is_violation": False
+                                })
+                            elif pred_class == "pen_stationery":
+                                annotated_objects.append({
+                                    "box": box,
+                                    "label": "PEN / STATIONERY (OK)",
+                                    "color": (0, 255, 128),
+                                    "is_phone": False,
+                                    "is_violation": False
+                                })
+                            elif pred_class == "book_notes":
+                                annotated_objects.append({
+                                    "box": box,
+                                    "label": "NOTES / BOOK (REVIEW)",
+                                    "color": (0, 180, 255),
+                                    "is_phone": False,
+                                    "is_violation": True
+                                })
+                            elif pred_class == "mouse_peripheral":
+                                annotated_objects.append({
+                                    "box": box,
+                                    "label": "MOUSE (OK)",
+                                    "color": (0, 255, 128),
+                                    "is_phone": False,
+                                    "is_violation": False
+                                })
+                            elif pred_class == "hand_bare":
+                                annotated_objects.append({
+                                    "box": box,
+                                    "label": "HAND / SLEEVE (OK)",
+                                    "color": (180, 220, 100),
+                                    "is_phone": False,
+                                    "is_violation": False
+                                })
+                            continue
+
+                        # Candidate Phone Verified by Classifier
+                        if pred_class == "cell_phone" and pred_conf >= self.conf_threshold:
                             annotated_objects.append({
                                 "box": box,
                                 "label": f"SMARTPHONE ({int(pred_conf*100)}%)",
@@ -667,91 +784,8 @@ class GuardianMonitor:
                                 "is_violation": True
                             })
                             confirmed_phones.append((pred_conf, box))
-
-                        elif pred_class == "packaging_box":
-                            annotated_objects.append({
-                                "box": box,
-                                "label": "BOX / PACKAGE (OK)",
-                                "color": (0, 255, 180),
-                                "is_phone": False,
-                                "is_violation": False
-                            })
-
-                        elif pred_class == "pen_stationery":
-                            annotated_objects.append({
-                                "box": box,
-                                "label": "PEN / STATIONERY (OK)",
-                                "color": (0, 255, 128),
-                                "is_phone": False,
-                                "is_violation": False
-                            })
-
-                        elif pred_class == "book_notes":
-                            annotated_objects.append({
-                                "box": box,
-                                "label": "NOTES / BOOK (REVIEW)",
-                                "color": (0, 180, 255),
-                                "is_phone": False,
-                                "is_violation": True
-                            })
-
-                        elif pred_class == "mouse_peripheral":
-                            annotated_objects.append({
-                                "box": box,
-                                "label": "MOUSE (OK)",
-                                "color": (0, 255, 128),
-                                "is_phone": False,
-                                "is_violation": False
-                            })
-
-                # 2b. High-Accuracy Hand ROI Inspection via Trained Classifier
-                if classifier_model is not None:
-                    for sk in skeleton_people:
-                        k_data = sk.get("k_data")
-                        if k_data is None:
-                            continue
-                        for w_idx in (9, 10):  # Left & right wrists
-                            wx, wy, w_conf = k_data[w_idx]
-                            if w_conf >= 0.12:
-                                hx1 = max(0, int(wx - 75))
-                                hy1 = max(0, int(wy - 95))
-                                hx2 = min(frame_w, int(wx + 75))
-                                hy2 = min(frame_h, int(wy + 95))
-                                if (hx2 - hx1) < 20 or (hy2 - hy1) < 20:
-                                    continue
-                                h_box = (hx1, hy1, hx2, hy2)
-                                if any(box_iou(h_box, o["box"]) > 0.35 for o in annotated_objects):
-                                    continue
-                                hand_crop = frame[hy1:hy2, hx1:hx2]
-                                if hand_crop.size > 0:
-                                    c_res = classifier_model(hand_crop, verbose=False)[0]
-                                    c_name = classifier_model.names[c_res.probs.top1]
-                                    c_conf = float(c_res.probs.top1conf)
-                                    if c_name == "cell_phone" and c_conf >= 0.75:
-                                        annotated_objects.append({
-                                            "box": h_box,
-                                            "label": f"SMARTPHONE ({int(c_conf*100)}%)",
-                                            "color": (0, 0, 255),
-                                            "is_phone": True,
-                                            "is_violation": True
-                                        })
-                                        confirmed_phones.append((c_conf, h_box))
-                                    elif c_name == "pen_stationery" and c_conf >= 0.75:
-                                        annotated_objects.append({
-                                            "box": h_box,
-                                            "label": "PEN / STATIONERY (OK)",
-                                            "color": (0, 255, 128),
-                                            "is_phone": False,
-                                            "is_violation": False
-                                        })
-                                    elif c_name == "packaging_box" and c_conf >= 0.80:
-                                        annotated_objects.append({
-                                            "box": h_box,
-                                            "label": "BOX / PACKAGE (OK)",
-                                            "color": (0, 255, 180),
-                                            "is_phone": False,
-                                            "is_violation": False
-                                        })
+                        else:
+                            self.latest_rejections.append(f"Phone low conf ({pred_conf:.2f} < {self.conf_threshold:.2f})")
 
                 # -----------------------------------------------------------
                 # 3. Person Action Aggregation & Candidate Tracking
@@ -769,6 +803,8 @@ class GuardianMonitor:
                         self.person_states[user_id] = {
                             "phone_history": deque(maxlen=PHONE_HISTORY_SIZE),
                             "phone_active": False,
+                            "review_state": "MONITORING_NORMAL",
+                            "primary_assoc": "NONE",
                             "phone_clear_frames": 0,
                             "away_start_time": None,
                             "away_duration": 0.0,
@@ -782,28 +818,54 @@ class GuardianMonitor:
                     state["score"] = max(0.0, state["score"] - elapsed * 0.4)
                     state["score_time"] = now
 
-                    # Phone proximity check
-                    phone_near = any(phone_near_person(ph_box, p_box) for _, ph_box in confirmed_phones)
-                    state["phone_history"].append(phone_near)
+                    # Stage C: Person/Object Spatial Association
+                    person_has_phone = False
+                    primary_assoc = "NONE"
+                    for _, ph_box in confirmed_phones:
+                        is_near, assoc_type, _ = check_phone_association(ph_box, sk, frame_w, frame_h)
+                        if is_near:
+                            person_has_phone = True
+                            primary_assoc = assoc_type
+                            break
+
+                    state["primary_assoc"] = primary_assoc
+                    state["phone_history"].append(person_has_phone)
                     hits = sum(state["phone_history"])
 
-                    if phone_near:
+                    if person_has_phone:
                         state["phone_clear_frames"] = 0
                     else:
                         state["phone_clear_frames"] += 1
 
-                    # Trigger candidate phone event after temporal consistency
+                    # Stage D: Five-State Non-Accusatory Review State Machine
+                    if hits == 0:
+                        review_state = "MONITORING_NORMAL"
+                    elif hits < 2:
+                        review_state = "CANDIDATE_DETECTED"
+                    elif hits < PHONE_HITS_REQUIRED:
+                        review_state = "DETECTION_UNDER_REVIEW"
+                    else:
+                        review_state = "POTENTIAL_PHONE_DETECTED"
+
+                    # Stage B & E: Temporal Confirmation & Cooldown Event Trigger
                     if hits >= PHONE_HITS_REQUIRED and not state["phone_active"]:
                         state["phone_active"] = True
+                        review_state = "REVIEW_REQUIRED"
                         if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
                             state["score"] = min(100.0, state["score"] + 30.0)
                             state["last_event_time"] = now
-                            self.send_event(user_id, "PHONE OBSERVED - REVIEW", state["score"], frame.copy())
-                            logger.info("Triggered phone review event for %s (score=%d)", user_id, round(state["score"]))
+                            event_desc = f"POTENTIAL PHONE DETECTED ({primary_assoc}) - REVIEW REQUIRED"
+                            self.send_event(user_id, event_desc, state["score"], frame.copy())
+                            logger.info("Triggered phone review event for %s (%s, score=%d)", user_id, primary_assoc, round(state["score"]))
+                            if self.save_debug_frames:
+                                self.save_debug_snapshot(frame, prefix=f"review_{user_id}")
 
                     if state["phone_active"] and state["phone_clear_frames"] >= PHONE_CLEAR_FRAMES:
                         state["phone_active"] = False
                         state["phone_history"].clear()
+                        review_state = "DETECTION_CLEARED"
+
+                    state["review_state"] = review_state
 
                     # Head turned / Looking away tracking
                     if gaze in ("LOOKING_LEFT", "LOOKING_RIGHT"):
@@ -818,13 +880,19 @@ class GuardianMonitor:
                         if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
                             state["score"] = min(100.0, state["score"] + 20.0)
                             state["last_event_time"] = now
-                            self.send_event(user_id, "PERSISTENT HEAD TURN - REVIEW", state["score"], frame.copy())
+                            self.send_event(user_id, "PERSISTENT HEAD TURN - REVIEW REQUIRED", state["score"], frame.copy())
                             logger.info("Triggered head turn event for %s (away: %.1fs)", user_id, state["away_duration"])
 
                     # Determine descriptive action status and visual color
-                    if state["phone_active"]:
-                        status = "VIOLATION: PHONE CONFIRMED"
+                    if state["phone_active"] or hits >= PHONE_HITS_REQUIRED:
+                        status = f"POTENTIAL PHONE ({primary_assoc}) - REVIEW"
                         color = (0, 0, 255)
+                    elif hits >= 2:
+                        status = f"OBJECT UNDER REVIEW ({hits}/{PHONE_HITS_REQUIRED})"
+                        color = (0, 140, 255)
+                    elif hits >= 1:
+                        status = "CANDIDATE DETECTED"
+                        color = (0, 220, 255)
                     elif "HAND_TO_EAR" in actions:
                         status = "SUSPICIOUS: HAND TO EAR (PHONE CALL)"
                         color = (0, 100, 255)
@@ -856,6 +924,8 @@ class GuardianMonitor:
                         "user_id": user_id,
                         "box": p_box,
                         "status": status,
+                        "review_state": review_state,
+                        "primary_assoc": primary_assoc,
                         "color": color,
                         "score": round(state["score"]),
                         "phone_confirmed": bool(state["phone_active"]),
@@ -866,10 +936,12 @@ class GuardianMonitor:
                     })
 
                 # Atomically publish detection snapshot
+                infer_elapsed = max(0.001, time.monotonic() - now)
                 with self.detection_lock:
                     self.latest_people = processed_people
                     self.latest_annotated_objects = annotated_objects
-                    self.inference_fps = 1.0 / max(0.001, time.monotonic() - now)
+                    self.inference_latency_ms = infer_elapsed * 1000.0
+                    self.inference_fps = 1.0 / infer_elapsed
 
             except Exception as exc:
                 logger.error("Inference worker error: %s", exc)
@@ -1000,11 +1072,50 @@ class GuardianMonitor:
                 cv2.rectangle(frame, (0, 0), (frame_w, 36), (20, 20, 25), -1)
                 active_phones = sum(1 for o in objects if o.get("is_phone"))
                 cam_label = f"Cam:{self.cam.src}" if self.cam else ""
+                dbg_label = " | [DEBUG HUD]" if self.debug_mode else ""
                 header = (
                     f"AI GUARDIAN | Session: {self.session_id} | People: {len(people)} | "
-                    f"Phones: {active_phones} | {cam_label} | FPS: {display_fps:.1f} | Q:Quit C:Cam D:Dash"
+                    f"Phones: {active_phones} | {cam_label} | FPS: {display_fps:.1f}{dbg_label} | "
+                    f"Q:Quit B:Debug S:Snap C:Cam D:Dash"
                 )
                 cv2.putText(frame, header, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+
+                # Prediction Debug HUD Overlay
+                if self.debug_mode:
+                    hud_w = min(380, frame_w - 20)
+                    hud_h = 240
+                    hud_x = frame_w - hud_w - 10
+                    hud_y = 45
+                    overlay = frame.copy()
+                    cv2.rectangle(overlay, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), (15, 15, 20), -1)
+                    cv2.addWeighted(overlay, 0.85, frame, 0.15, 0, frame)
+                    cv2.rectangle(frame, (hud_x, hud_y), (hud_x + hud_w, hud_y + hud_h), (0, 200, 255), 1)
+
+                    primary_p = people[0] if people else {}
+                    hud_lines = [
+                        "=== PREDICTION DEBUG HUD ===",
+                        f"Detector: {os.path.basename(self.model_path)} (COCO)",
+                        f"Classifier: {os.path.basename(self.classifier_model_path)}",
+                        f"Inference: {self.inference_latency_ms:.1f}ms ({self.inference_fps:.1f} FPS)",
+                        f"Primary: {primary_p.get('user_id', 'None')} | Assoc: {primary_p.get('primary_assoc', 'NONE')}",
+                        f"Review State: {primary_p.get('review_state', 'NORMAL')}",
+                        "--- RECENT REJECTIONS / FILTERS ---"
+                    ]
+                    for rj in list(self.latest_rejections)[-3:]:
+                        hud_lines.append(f"> {rj[:42]}")
+                    if not self.latest_rejections:
+                        hud_lines.append("> No rejections yet (clean)")
+                    hud_lines.append("Shortcuts: [B] Toggle HUD  [S] Save Frame")
+
+                    for l_idx, line_txt in enumerate(hud_lines):
+                        ly = hud_y + 18 + l_idx * 18
+                        c = (0, 255, 220) if l_idx == 0 else (200, 200, 200)
+                        if "Reject" in line_txt or "Classifier" in line_txt and ">" in line_txt:
+                            c = (100, 200, 255)
+                        elif "Shortcuts:" in line_txt:
+                            c = (0, 255, 140)
+                        cv2.putText(frame, line_txt, (hud_x + 8, ly),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, c, 1, cv2.LINE_AA)
 
                 # Send state updates periodically to dashboard (1.0s interval)
                 if now - last_state_update >= STATE_UPDATE_INTERVAL:
@@ -1017,6 +1128,12 @@ class GuardianMonitor:
                     if key in (ord("q"), ord("Q"), 27):
                         logger.info("Exit requested by user ('Q' pressed).")
                         break
+                    elif key in (ord("b"), ord("B")):
+                        self.debug_mode = not self.debug_mode
+                        logger.info("Prediction Debug HUD toggled: %s", self.debug_mode)
+                    elif key in (ord("s"), ord("S")):
+                        saved = self.save_debug_snapshot(frame, prefix="manual_debug")
+                        logger.info("Saved manual debug frame: %s", saved)
                     elif key in (ord("c"), ord("C")):
                         if self.cam:
                             self.cam.switch_next_camera()
@@ -1052,6 +1169,9 @@ def parse_args():
     parser.add_argument("--model", "-m", default=DETECTOR_MODEL_PATH, help="Path to YOLO weights (.pt)")
     parser.add_argument("--headless", action="store_true", help="Run without opening GUI preview window")
     parser.add_argument("--test-frames", type=int, default=0, help="Run for N frames and exit (for testing)")
+    parser.add_argument("--debug", action="store_true", help="Enable on-screen Prediction Debug HUD")
+    parser.add_argument("--save-debug-frames", action="store_true", help="Save debug snapshots of candidate/rejected frames")
+    parser.add_argument("--conf", type=float, default=PHONE_CONFIDENCE, help="Detection confidence threshold")
     return parser.parse_args()
 
 
@@ -1073,6 +1193,9 @@ if __name__ == "__main__":
         camera_index=args.camera,
         model_path=args.model,
         headless=args.headless,
-        test_frames=args.test_frames
+        test_frames=args.test_frames,
+        debug=args.debug,
+        save_debug_frames=args.save_debug_frames,
+        conf_threshold=args.conf
     )
     monitor.run()
