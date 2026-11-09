@@ -54,11 +54,17 @@ def start_project():
 
     # 3. Start Camera Monitor in foreground
     print("\n[3/3] Launching AI Computer Vision Monitor (face_monitor.py)...")
-    print("      Press 'Q' inside the camera window to stop monitoring.")
+    print("      Shortcuts: 'Q': Exit | 'B': Debug HUD | 'S': Snap | 'C': Cam | 'D': Dashboard")
     print("-" * 60 + "\n")
 
+    forward_args = sys.argv[1:]
+    monitor_cmd = [py_exec, "face_monitor.py"]
+    if not any(arg in ("--session", "-s") for arg in forward_args):
+        monitor_cmd.extend(["--session", "DEMO_SESSION"])
+    monitor_cmd.extend(forward_args)
+
     try:
-        subprocess.call([py_exec, "face_monitor.py", "--session", "DEMO_SESSION"], cwd=str(BASE_DIR))
+        subprocess.call(monitor_cmd, cwd=str(BASE_DIR))
     except KeyboardInterrupt:
         print("\n[STOP] Received shutdown signal.")
     finally:
