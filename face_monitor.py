@@ -405,6 +405,9 @@ class GuardianMonitor:
         self.latest_rejections = deque(maxlen=6)
         self.inference_fps = 0.0
         self.inference_latency_ms = 0.0
+        self.inference_ready = False
+        self.detector_failed = False
+        self.last_inference_time = 0.0
 
         # Network Queue
         self.network_queue = queue.Queue(maxsize=30)
@@ -581,6 +584,7 @@ class GuardianMonitor:
             logger.info("YOLO Detector loaded.")
         except Exception as exc:
             logger.error("Failed to load detector '%s': %s", self.model_path, exc)
+            self.detector_failed = True
             return
 
         pose_model = None
@@ -598,6 +602,8 @@ class GuardianMonitor:
                 logger.info("Trained Guardian Classifier model loaded.")
             except Exception as exc:
                 logger.warning("Could not load classifier model: %s", exc)
+
+        self.inference_ready = True
 
         while self.running:
             if self.simulating:
@@ -818,15 +824,24 @@ class GuardianMonitor:
                     state["score"] = max(0.0, state["score"] - elapsed * 0.4)
                     state["score_time"] = now
 
-                    # Stage C: Person/Object Spatial Association
+                    # Stage C: Multi-Person Spatial Association (Each phone assigned to closest person)
                     person_has_phone = False
                     primary_assoc = "NONE"
                     for _, ph_box in confirmed_phones:
-                        is_near, assoc_type, _ = check_phone_association(ph_box, sk, frame_w, frame_h)
+                        is_near, assoc_type, dist = check_phone_association(ph_box, sk["box"], sk.get("k_data"))
                         if is_near:
-                            person_has_phone = True
-                            primary_assoc = assoc_type
-                            break
+                            # Verify if this person is the closest candidate to this phone
+                            is_closest = True
+                            for other_sk in skeleton_people:
+                                if other_sk is not sk:
+                                    _, _, other_dist = check_phone_association(ph_box, other_sk["box"], other_sk.get("k_data"))
+                                    if other_dist >= 0 and other_dist < dist:
+                                        is_closest = False
+                                        break
+                            if is_closest:
+                                person_has_phone = True
+                                primary_assoc = assoc_type
+                                break
 
                     state["primary_assoc"] = primary_assoc
                     state["phone_history"].append(person_has_phone)
@@ -935,6 +950,16 @@ class GuardianMonitor:
                         "person_confidence": round(sk["conf"], 3)
                     })
 
+                # Update absent candidates in state tracking (clean resets)
+                current_user_ids = {p["user_id"] for p in processed_people}
+                for uid, u_state in list(self.person_states.items()):
+                    if uid not in current_user_ids:
+                        u_state["phone_clear_frames"] += 1
+                        if u_state["phone_clear_frames"] >= PHONE_CLEAR_FRAMES:
+                            u_state["phone_active"] = False
+                            u_state["phone_history"].clear()
+                            u_state["review_state"] = "DETECTION_CLEARED"
+
                 # Atomically publish detection snapshot
                 infer_elapsed = max(0.001, time.monotonic() - now)
                 with self.detection_lock:
@@ -942,6 +967,7 @@ class GuardianMonitor:
                     self.latest_annotated_objects = annotated_objects
                     self.inference_latency_ms = infer_elapsed * 1000.0
                     self.inference_fps = 1.0 / infer_elapsed
+                    self.last_inference_time = time.monotonic()
 
             except Exception as exc:
                 logger.error("Inference worker error: %s", exc)
@@ -1049,7 +1075,16 @@ class GuardianMonitor:
                                 (30, frame_h // 4 + 82), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 220, 220), 1, cv2.LINE_AA)
                     cv2.putText(frame, "3. Press 'C' to switch to next camera device (0/1/2).",
                                 (30, frame_h // 4 + 106), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 180), 1, cv2.LINE_AA)
+                elif not getattr(self, "inference_ready", False):
+                    # AI models loading into memory
+                    cv2.putText(frame, "INITIALIZING AI VISION ENGINE...", (frame_w // 5, frame_h // 2),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2, cv2.LINE_AA)
+                elif getattr(self, "detector_failed", False):
+                    # AI detector failed to initialize
+                    cv2.putText(frame, "AI DETECTOR ERROR - RESTART MONITOR", (frame_w // 6, frame_h // 2),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2, cv2.LINE_AA)
                 elif not people:
+                    # Verified active inference, but zero candidates in seat
                     cv2.putText(frame, "CANDIDATE ABSENT - EMPTY SEAT", (frame_w // 4, frame_h // 2),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.70, (0, 100, 255), 2, cv2.LINE_AA)
 
