@@ -3,10 +3,22 @@
  */
 
 // ---------------------------------------------------------------------------
-// Global Application State
+// Global Application State & Initial Session Resolution
 // ---------------------------------------------------------------------------
+function getInitialSession() {
+  const urlParam = new URLSearchParams(window.location.search).get('session');
+  if (urlParam && urlParam.trim()) {
+    return urlParam.trim().toUpperCase();
+  }
+  const saved = localStorage.getItem('guardian_current_session');
+  if (saved && saved.trim()) {
+    return saved.trim().toUpperCase();
+  }
+  return 'DEMO_SESSION';
+}
+
 const App = {
-  currentSession: 'DEMO_SESSION',
+  currentSession: getInitialSession(),
   activeTab: 'overview',
   pollIntervalMs: 2500,
   pollTimer: null,
@@ -17,7 +29,8 @@ const App = {
   stats: {},
   liveState: {},
   violations: [],
-  evidenceItems: []
+  evidenceItems: [],
+  sessions: []
 };
 
 // ---------------------------------------------------------------------------
@@ -98,9 +111,7 @@ function playAlertTone() {
     gain.connect(ctx.destination);
     osc.start();
     osc.stop(ctx.currentTime + 0.4);
-  } catch (e) {
-    // Audio context may require user gesture
-  }
+  } catch (e) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -128,7 +139,7 @@ function initNavigation() {
       // Close mobile sidebar if open
       $('sidebar').classList.remove('open');
 
-      // Refresh data for the newly opened tab
+      // Refresh data for the newly opened tab immediately
       refreshActiveView();
     });
   });
@@ -143,53 +154,162 @@ function initNavigation() {
 }
 
 // ---------------------------------------------------------------------------
-// Session Switcher & Selector
+// Session Switcher & Selector (Bug 1 & 4 Fix)
 // ---------------------------------------------------------------------------
 async function loadSessionsList() {
+  const container = $('sessionsListContainer');
   try {
     const res = await fetch('/api/sessions');
-    if (!res.ok) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const sessions = await res.json();
+    App.sessions = Array.isArray(sessions) ? sessions : [];
+
+    // 1. Populate topbar select dropdown
     const select = $('sessionSelect');
-    if (!select) return;
+    if (select) {
+      const currentVal = App.currentSession;
+      select.innerHTML = '<option value="ALL">All Sessions (Global)</option>';
+      let foundCurrent = false;
 
-    const currentVal = App.currentSession;
-    select.innerHTML = '<option value="ALL">All Sessions</option>';
+      App.sessions.forEach(s => {
+        const opt = document.createElement('option');
+        opt.value = s.session_id;
+        opt.textContent = `${s.session_id} (${s.violation_count} events${s.is_active ? ' • LIVE' : ''})`;
+        if (s.session_id === currentVal) {
+          opt.selected = true;
+          foundCurrent = true;
+        }
+        select.appendChild(opt);
+      });
 
-    let foundCurrent = false;
-    sessions.forEach(s => {
-      const opt = document.createElement('option');
-      opt.value = s.session_id;
-      opt.textContent = `${s.session_id} (${s.violation_count} events${s.is_active ? ' • LIVE' : ''})`;
-      if (s.session_id === currentVal) {
+      if (!foundCurrent && currentVal !== 'ALL') {
+        const opt = document.createElement('option');
+        opt.value = currentVal;
+        opt.textContent = `${currentVal} (Selected)`;
         opt.selected = true;
-        foundCurrent = true;
+        select.appendChild(opt);
       }
-      select.appendChild(opt);
-    });
-
-    if (!foundCurrent && currentVal !== 'ALL') {
-      const opt = document.createElement('option');
-      opt.value = currentVal;
-      opt.textContent = `${currentVal} (Active)`;
-      opt.selected = true;
-      select.appendChild(opt);
     }
+
+    // 2. Render cards on Sessions tab
+    renderSessionsView(App.sessions);
+
   } catch (e) {
     console.warn('Could not load sessions:', e);
+    if (container) {
+      container.innerHTML = `
+        <div style="grid-column: 1 / -1; padding: 24px; text-align: center; color: var(--danger); background: var(--danger-bg); border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);">
+          Failed to load session history. <button class="btn btn-secondary btn-sm" onclick="loadSessionsList()" style="margin-left: 10px;">Retry</button>
+        </div>
+      `;
+    }
   }
 }
 
+function renderSessionsView(sessions) {
+  const container = $('sessionsListContainer');
+  if (!container) return;
+
+  if (!sessions || sessions.length === 0) {
+    container.innerHTML = `
+      <div style="grid-column: 1 / -1; text-align: center; padding: 40px; color: var(--text-dim);">
+        <p style="font-size: 15px; margin-bottom: 8px;">No monitoring sessions found in database.</p>
+        <span style="font-size: 12px;">Launch <code>python face_monitor.py --session DEMO_SESSION</code> to initiate monitoring.</span>
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = sessions.map(s => {
+    const isCurrent = (s.session_id === App.currentSession);
+    const borderStyle = isCurrent ? 'border: 2px solid var(--accent-cyan); box-shadow: 0 0 16px rgba(0, 242, 254, 0.16);' : 'border: 1px solid var(--border-subtle);';
+
+    return `
+      <div style="position: relative; ${borderStyle} padding: 20px; border-radius: var(--radius-sm); background: var(--bg-surface); display: flex; flex-direction: column; justify-content: space-between;">
+        <div>
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;">
+            <div>
+              <div style="font-size: 16px; font-weight: 800; color: #fff; letter-spacing: 0.5px;">${escapeHtml(s.session_id)}</div>
+              <div style="font-size: 11px; margin-top: 3px;">
+                ${s.is_active ? '<span style="color:var(--success); font-weight:700;">● LIVE TELEMETRY STREAM</span>' : '<span style="color:var(--text-dim);">Archived Session</span>'}
+              </div>
+            </div>
+            ${isCurrent ? '<span class="status-pill online" style="font-size: 10px; padding: 3px 8px;">CURRENT</span>' : ''}
+          </div>
+
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 16px 0; padding: 12px; background: var(--bg-card); border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);">
+            <div>
+              <div style="font-size: 11px; color: var(--text-dim); text-transform: uppercase;">Total Events</div>
+              <div style="font-size: 18px; font-weight: 700; color: var(--accent-cyan); margin-top: 2px;">${s.violation_count}</div>
+            </div>
+            <div>
+              <div style="font-size: 11px; color: var(--text-dim); text-transform: uppercase;">Active Viewers</div>
+              <div style="font-size: 18px; font-weight: 700; color: var(--text-main); margin-top: 2px;">${s.people_count > 0 ? s.people_count : '—'}</div>
+            </div>
+            <div style="grid-column: 1 / -1; border-top: 1px solid var(--border-subtle); padding-top: 8px;">
+              <div style="font-size: 11px; color: var(--text-dim);">Last Active: <strong style="color:var(--text-muted); font-weight:600;">${formatDate(s.last_activity)}</strong></div>
+            </div>
+          </div>
+        </div>
+
+        <div style="display: flex; gap: 8px; margin-top: 12px;">
+          ${isCurrent ? `
+            <button class="btn btn-secondary btn-sm" style="flex: 1; pointer-events: none; opacity: 0.8;" disabled>
+              ✓ Selected
+            </button>
+          ` : `
+            <button class="btn btn-primary btn-sm" style="flex: 1;" onclick="handleSessionChange('${escapeHtml(s.session_id)}'); showToast('Switched to session ${escapeHtml(s.session_id)}', 'info');">
+              Switch &amp; View
+            </button>
+          `}
+          <button class="btn btn-secondary btn-sm" title="Download Official PDF Audit Report" onclick="window.open('/api/report/${encodeURIComponent(s.session_id)}/pdf', '_blank')">
+            PDF Report &nearr;
+          </button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
 function handleSessionChange(newSession) {
-  App.currentSession = newSession.trim().toUpperCase() || 'DEMO_SESSION';
-  $('currentSessionDisplay').textContent = App.currentSession;
-  fetchDashboardData();
+  const sanitized = (newSession || 'DEMO_SESSION').trim().toUpperCase();
+  App.currentSession = sanitized || 'DEMO_SESSION';
+  localStorage.setItem('guardian_current_session', App.currentSession);
+
+  // Sync URL query param without reload
+  try {
+    const url = new URL(window.location);
+    if (App.currentSession === 'DEMO_SESSION') {
+      url.searchParams.delete('session');
+    } else {
+      url.searchParams.set('session', App.currentSession);
+    }
+    window.history.replaceState({}, '', url);
+  } catch (e) {}
+
+  // Sync select element
+  const sel = $('sessionSelect');
+  if (sel && sel.value !== App.currentSession) {
+    sel.value = App.currentSession;
+  }
+
+  // Sync session displays across header and tabs
+  if ($('currentSessionDisplay')) {
+    $('currentSessionDisplay').textContent = App.currentSession;
+  }
+  if ($('analyticsSessionBadge')) {
+    $('analyticsSessionBadge').textContent = `Session: ${App.currentSession}`;
+  }
+
+  // Trigger comprehensive refresh across all sections
+  fetchDashboardData(true);
+  loadSessionsList();
 }
 
 // ---------------------------------------------------------------------------
 // Core Data Fetching Loop
 // ---------------------------------------------------------------------------
-async function fetchDashboardData() {
+async function fetchDashboardData(forceRefreshAll = false) {
   if (App.isPolling) return;
   App.isPolling = true;
 
@@ -218,14 +338,16 @@ async function fetchDashboardData() {
     renderLivePeople(state);
     updateSystemHealthWidgets(health);
 
-    // If on review events or evidence tab, also refresh those tables
-    if (App.activeTab === 'events' || App.activeTab === 'overview') {
+    // Refresh violations for overview and review events tabs
+    if (forceRefreshAll || App.activeTab === 'events' || App.activeTab === 'overview' || App.activeTab === 'analytics') {
       fetchViolations();
     }
-    if (App.activeTab === 'evidence') {
+    // Refresh gallery if on evidence tab or forced
+    if (forceRefreshAll || App.activeTab === 'evidence') {
       fetchEvidence();
     }
-    if (App.activeTab === 'analytics') {
+    // Refresh analytics if on analytics tab or forced
+    if (forceRefreshAll || App.activeTab === 'analytics') {
       renderAnalytics();
     }
 
@@ -312,7 +434,6 @@ function renderLivePeople(state) {
     const isAlert = /PHONE OBSERVED|REVIEW/i.test(p.status || '');
     const isChecking = /CHECK|CANDIDATE/i.test(p.status || '');
     const cardClass = isAlert ? 'person-card alert' : 'person-card';
-    const badgeClass = isAlert ? 'btn-danger' : (isChecking ? 'btn-secondary' : 'btn-success');
     const scoreVal = Math.min(100, Math.max(0, p.score || 0));
 
     return `
@@ -339,14 +460,14 @@ function renderLivePeople(state) {
 }
 
 // ---------------------------------------------------------------------------
-// Violations & Review Events Panel
+// Violations & Review Events Panel (Bug 2 Fix)
 // ---------------------------------------------------------------------------
 async function fetchViolations() {
   const sid = encodeURIComponent(App.currentSession);
   const statusFilter = $('filterStatus') ? $('filterStatus').value : '';
   const categoryFilter = $('filterCategory') ? $('filterCategory').value : '';
 
-  let url = `/api/violations?session_id=${sid}&limit=150`;
+  let url = `/api/violations?session_id=${sid}&limit=250`;
   if (statusFilter) url += `&status=${encodeURIComponent(statusFilter)}`;
   if (categoryFilter) url += `&category=${encodeURIComponent(categoryFilter)}`;
 
@@ -374,8 +495,8 @@ async function fetchViolations() {
 }
 
 function renderViolationsTable(events) {
-  const tbody = $('eventsTableBody');
-  if (!tbody) return;
+  const tbodyPrimary = $('eventsTableBody');           // Overview Tab
+  const tbodySecondary = $('eventsTableBodySecondary'); // Review Events Tab
 
   const searchQuery = ($('searchEvents') ? $('searchEvents').value : '').toLowerCase().trim();
 
@@ -384,18 +505,20 @@ function renderViolationsTable(events) {
     return (
       (e.user_id || '').toLowerCase().includes(searchQuery) ||
       (e.violation_type || '').toLowerCase().includes(searchQuery) ||
-      String(e.id).includes(searchQuery)
+      String(e.id).includes(searchQuery) ||
+      (e.session_id || '').toLowerCase().includes(searchQuery)
     );
   });
 
-  if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; color: var(--text-dim); padding: 32px;">No review events recorded matching current filters.</td></tr>`;
-    return;
+  const countBadge = $('eventsLogCount');
+  if (countBadge) {
+    countBadge.textContent = `(${filtered.length} of ${events.length} events • Session: ${App.currentSession})`;
   }
 
-  tbody.innerHTML = filtered.map(e => {
+  const renderRow = (e) => {
     const isAlert = /PHONE/i.test(e.violation_type || '');
-    const badgeClass = isAlert ? 'btn-danger' : 'btn-secondary';
+    const isHead = /HEAD/i.test(e.violation_type || '');
+    const badgeClass = isAlert ? 'btn-danger' : (isHead ? 'btn-secondary' : 'btn-primary');
     const statusPillClass = e.status === 'REVIEWED' ? 'online' : (e.status === 'DISMISSED' ? '' : 'alert');
 
     return `
@@ -406,7 +529,7 @@ function renderViolationsTable(events) {
           <div style="font-size: 11px; color: var(--text-dim);">${escapeHtml(e.session_id)}</div>
         </td>
         <td>
-          <span class="btn ${badgeClass} btn-sm" style="pointer-events: none;">
+          <span class="btn ${badgeClass} btn-sm" style="pointer-events: none; font-size: 11px; padding: 4px 8px;">
             ${escapeHtml(e.violation_type)}
           </span>
         </td>
@@ -444,7 +567,20 @@ function renderViolationsTable(events) {
         </td>
       </tr>
     `;
-  }).join('');
+  };
+
+  const emptyRow = `<tr><td colspan="7" style="text-align: center; color: var(--text-dim); padding: 32px;">No review events recorded for session "${escapeHtml(App.currentSession)}" matching current filters.</td></tr>`;
+
+  // 1. Render up to 10 latest on Overview tab
+  if (tbodyPrimary) {
+    const previewList = filtered.slice(0, 10);
+    tbodyPrimary.innerHTML = previewList.length > 0 ? previewList.map(renderRow).join('') : emptyRow;
+  }
+
+  // 2. Render all matching on Review Events tab
+  if (tbodySecondary) {
+    tbodySecondary.innerHTML = filtered.length > 0 ? filtered.map(renderRow).join('') : emptyRow;
+  }
 }
 
 async function updateEventStatus(id, newStatus) {
@@ -466,15 +602,21 @@ async function updateEventStatus(id, newStatus) {
 }
 
 // ---------------------------------------------------------------------------
-// Evidence Gallery View
+// Evidence Gallery View (Bug 3 Fix)
 // ---------------------------------------------------------------------------
 async function fetchEvidence() {
   const sid = encodeURIComponent(App.currentSession);
   try {
-    const res = await fetch(`/api/evidence_list?session_id=${sid}&limit=80`);
+    const res = await fetch(`/api/evidence_list?session_id=${sid}&limit=250`);
     if (!res.ok) return;
     const items = await res.json();
     App.evidenceItems = Array.isArray(items) ? items : [];
+
+    const badge = $('evidenceCountBadge');
+    if (badge) {
+      badge.textContent = `(${App.evidenceItems.length} captures • Session: ${App.currentSession})`;
+    }
+
     renderEvidenceGallery(App.evidenceItems);
   } catch (e) {
     console.error('Failed to load evidence items:', e);
@@ -488,8 +630,8 @@ function renderEvidenceGallery(items) {
   if (items.length === 0) {
     grid.innerHTML = `
       <div style="grid-column: 1 / -1; text-align: center; padding: 48px; color: var(--text-dim);">
-        <p style="font-size: 15px; margin-bottom: 8px;">No evidence captures found for ${escapeHtml(App.currentSession)}.</p>
-        <span style="font-size: 12px;">When candidates trigger review events, screenshots are saved here automatically.</span>
+        <p style="font-size: 15px; margin-bottom: 8px;">No evidence captures found for session "${escapeHtml(App.currentSession)}".</p>
+        <span style="font-size: 12px;">When candidates trigger review events, snapshots are saved here automatically.</span>
       </div>
     `;
     return;
@@ -551,37 +693,70 @@ function closeLightbox() {
 }
 
 // ---------------------------------------------------------------------------
-// Analytics & Reports Generator
+// Analytics & Reports Generator (Bug 5 Fix)
 // ---------------------------------------------------------------------------
 function renderAnalytics() {
-  const stats = App.stats;
-  if (!stats) return;
-
-  const container = $('categoryBreakdownContainer');
-  if (!container) return;
-
+  const stats = App.stats || {};
   const categories = stats.category_distribution || [];
-  if (categories.length === 0) {
-    container.innerHTML = '<div style="color: var(--text-dim); padding: 20px;">No category records available for this session.</div>';
-    return;
+  const container = $('categoryBreakdownContainer');
+
+  if ($('analyticsSessionBadge')) {
+    $('analyticsSessionBadge').textContent = `Session: ${App.currentSession}`;
   }
 
-  const total = categories.reduce((sum, c) => sum + c.count, 0) || 1;
+  if (container) {
+    if (categories.length === 0) {
+      container.innerHTML = `<div style="color: var(--text-dim); padding: 20px;">No category records available for session "${escapeHtml(App.currentSession)}".</div>`;
+    } else {
+      const total = categories.reduce((sum, c) => sum + c.count, 0) || 1;
+      container.innerHTML = categories.map(cat => {
+        const pct = Math.round((cat.count / total) * 100);
+        return `
+          <div style="margin-bottom: 14px;">
+            <div style="display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px;">
+              <span>${escapeHtml(cat.type)}</span>
+              <span style="font-weight: 700; color: var(--accent-cyan);">${cat.count} (${pct}%)</span>
+            </div>
+            <div class="risk-meter" style="height: 8px;">
+              <div class="risk-fill" style="width: ${pct}%;"></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
 
-  container.innerHTML = categories.map(cat => {
-    const pct = Math.round((cat.count / total) * 100);
-    return `
-      <div style="margin-bottom: 14px;">
-        <div style="display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px;">
-          <span>${escapeHtml(cat.type)}</span>
-          <span style="font-weight: 700; color: var(--accent-cyan);">${cat.count} (${pct}%)</span>
-        </div>
-        <div class="risk-meter" style="height: 8px;">
-          <div class="risk-fill" style="width: ${pct}%;"></div>
-        </div>
-      </div>
-    `;
-  }).join('');
+  // Calculate real metrics from database
+  const totalEvents = stats.total_review_events || App.violations.length || 0;
+  const highPriority = stats.high_priority_events || 0;
+  const highRiskPct = totalEvents > 0 ? Math.round((highPriority / totalEvents) * 100) : 0;
+
+  const evidenceCount = App.violations.filter(v => v.evidence_path || v.evidence_url).length;
+  const evidencePct = totalEvents > 0 ? Math.round((evidenceCount / totalEvents) * 100) : (totalEvents === 0 ? 100 : 0);
+
+  const reviewedCount = App.violations.filter(v => v.status === 'REVIEWED').length;
+  const reviewedPct = totalEvents > 0 ? Math.round((reviewedCount / totalEvents) * 100) : 0;
+
+  if ($('analyticsHighRiskRatio')) {
+    $('analyticsHighRiskRatio').textContent = `${highRiskPct}%`;
+  }
+  if ($('analyticsHighRiskDesc')) {
+    $('analyticsHighRiskDesc').textContent = `${highPriority} of ${totalEvents} signals flagged as high priority (score >= 40 or phone detected).`;
+  }
+
+  if ($('analyticsEvidenceRetention')) {
+    $('analyticsEvidenceRetention').textContent = `${evidencePct}% Retained`;
+  }
+  if ($('analyticsEvidenceDesc')) {
+    $('analyticsEvidenceDesc').textContent = `${evidenceCount} of ${totalEvents} flagged candidate frames have on-disk JPG evidence.`;
+  }
+
+  if ($('analyticsReviewCoverage')) {
+    $('analyticsReviewCoverage').textContent = `${reviewedPct}%`;
+  }
+  if ($('analyticsReviewDesc')) {
+    $('analyticsReviewDesc').textContent = `${reviewedCount} of ${totalEvents} events verified by proctor.`;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +787,7 @@ function updateSystemHealthWidgets(health) {
 // Initialization & Event Listeners
 // ---------------------------------------------------------------------------
 function refreshActiveView() {
-  fetchDashboardData();
+  fetchDashboardData(true);
   if (App.activeTab === 'sessions') {
     loadSessionsList();
   }
@@ -634,8 +809,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const refreshBtn = $('refreshBtn');
   if (refreshBtn) {
     refreshBtn.addEventListener('click', () => {
-      fetchDashboardData();
-      showToast('Dashboard data refreshed.', 'info');
+      fetchDashboardData(true);
+      loadSessionsList();
+      showToast(`Data refreshed for session ${App.currentSession}.`, 'info');
     });
   }
 
@@ -680,10 +856,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Initial trigger
-  fetchDashboardData();
+  fetchDashboardData(true);
 
   // Start polling
-  App.pollTimer = setInterval(fetchDashboardData, App.pollIntervalMs);
+  App.pollTimer = setInterval(() => fetchDashboardData(false), App.pollIntervalMs);
 });
 
 function downloadCurrentSessionPDF() {
@@ -691,4 +867,3 @@ function downloadCurrentSessionPDF() {
   showToast(`Generating audit PDF for session ${App.currentSession}...`, 'info');
   window.open(`/api/report/${sid}/pdf`, '_blank');
 }
-

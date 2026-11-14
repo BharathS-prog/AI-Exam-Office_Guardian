@@ -1,9 +1,9 @@
 @echo off
-title AI Exam & Office Guardian Launcher
+title AI Exam ^& Office Guardian Launcher
 cd /d "%~dp0"
 
 echo ================================================================
-echo    AI EXAM & OFFICE GUARDIAN - ENTERPRISE LAUNCHER
+echo    AI EXAM ^& OFFICE GUARDIAN - ENTERPRISE LAUNCHER
 echo ================================================================
 echo.
 

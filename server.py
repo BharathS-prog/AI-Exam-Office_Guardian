@@ -660,10 +660,16 @@ def get_session_report(session_id):
     try:
         with get_db() as conn:
             cur = conn.cursor()
-            rows = cur.execute("""
-                SELECT id, user_id, violation_type, score, status, timestamp, evidence_path
-                FROM violations WHERE session_id = ? ORDER BY id ASC
-            """, (sid,)).fetchall()
+            if sid == "ALL":
+                rows = cur.execute("""
+                    SELECT id, session_id, user_id, violation_type, score, status, timestamp, evidence_path
+                    FROM violations ORDER BY id ASC
+                """).fetchall()
+            else:
+                rows = cur.execute("""
+                    SELECT id, session_id, user_id, violation_type, score, status, timestamp, evidence_path
+                    FROM violations WHERE session_id = ? ORDER BY id ASC
+                """, (sid,)).fetchall()
             
             violations = [dict(r) for r in rows]
             total_score = sum(v["score"] for v in violations)
@@ -678,6 +684,7 @@ def get_session_report(session_id):
             "violations": violations
         })
     except Exception as exc:
+        logger.exception("Failed to get report for %s: %s", sid, exc)
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 @app.get("/api/report/<session_id>/pdf")
@@ -686,10 +693,16 @@ def download_session_pdf(session_id):
     try:
         with get_db() as conn:
             cur = conn.cursor()
-            rows = cur.execute("""
-                SELECT id, user_id, violation_type, score, status, timestamp, evidence_path
-                FROM violations WHERE session_id = ? ORDER BY id ASC
-            """, (sid,)).fetchall()
+            if sid == "ALL":
+                rows = cur.execute("""
+                    SELECT id, session_id, user_id, violation_type, score, status, timestamp, evidence_path
+                    FROM violations ORDER BY id ASC
+                """).fetchall()
+            else:
+                rows = cur.execute("""
+                    SELECT id, session_id, user_id, violation_type, score, status, timestamp, evidence_path
+                    FROM violations WHERE session_id = ? ORDER BY id ASC
+                """, (sid,)).fetchall()
             violations = [dict(r) for r in rows]
 
         pdf_bytes = generate_session_pdf(session_id=sid, violations_data=violations)
@@ -700,6 +713,7 @@ def download_session_pdf(session_id):
         )
     except Exception as exc:
         logger.exception("Failed to generate PDF for %s: %s", sid, exc)
+        return jsonify({"ok": False, "error": str(exc)}), 500
 # ---------------------------------------------------------------------------
 # Hardware IoT / ESP32 BLE Device Scanner API
 # ---------------------------------------------------------------------------
