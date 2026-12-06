@@ -1,12 +1,23 @@
 import os
+import sys
+import time
+import atexit
+import signal
 import base64
 import logging
 import sqlite3
+import threading
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from flask import Flask, jsonify, render_template, request, send_from_directory, Response
 from werkzeug.utils import secure_filename
 from report_generator import generate_session_pdf
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 # ---------------------------------------------------------------------------
 # Configuration & Paths
@@ -32,8 +43,178 @@ app = Flask(
 app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # 12 MB max request body
 
 # In-memory live state registry per session ID
-# Format: { session_id: { "timestamp": iso, "people": [...], "people_count": int, "camera_active": bool, "last_heartbeat": float } }
+# Format: { session_id: { "timestamp": iso, "people": [...], "people_count": int, "camera_active": bool, ... } }
 live_sessions = {}
+SERVER_START_TIME = time.monotonic()
+API_ERRORS_COUNT = 0
+
+
+# ---------------------------------------------------------------------------
+# Managed Camera Subprocess Controller (Phase 1)
+# ---------------------------------------------------------------------------
+class CameraManager:
+    """Thread-safe singleton managing the face_monitor.py child process."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.proc = None
+        self.session_id = "DEMO_SESSION"
+        self.desired_running = False
+        self.status = "STOPPED"
+        self.restart_count = 0
+        self.max_restarts = 3
+        self.last_error = None
+        self.started_at = None
+        self._supervisor_started = False
+
+    def _ensure_supervisor(self):
+        if self._supervisor_started:
+            return
+        self._supervisor_started = True
+        t = threading.Thread(target=self._supervisor_loop, daemon=True)
+        t.start()
+
+    def _supervisor_loop(self):
+        while True:
+            time.sleep(2.5)
+            with self._lock:
+                if not self.desired_running or self.proc is None:
+                    continue
+                rc = self.proc.poll()
+                if rc is not None:
+                    # Process exited
+                    if rc == 0:
+                        logger.info("[CameraManager] Camera monitor exited cleanly (code 0).")
+                        self.desired_running = False
+                        self.status = "STOPPED"
+                        self.proc = None
+                    else:
+                        self.last_error = f"Monitor exited unexpectedly with code {rc}"
+                        logger.warning("[CameraManager] %s", self.last_error)
+                        if self.restart_count < self.max_restarts:
+                            self.restart_count += 1
+                            self.status = "RESTARTING"
+                            logger.info("[CameraManager] Restarting camera monitor (attempt %d/%d)...",
+                                        self.restart_count, self.max_restarts)
+                            self._spawn_locked(self.session_id)
+                        else:
+                            self.status = "ERROR"
+                            self.desired_running = False
+                            self.proc = None
+                            logger.error("[CameraManager] Max restarts (%d) reached. Stopped.", self.max_restarts)
+
+    def _spawn_locked(self, session_id, headless=None):
+        venv_py = BASE_DIR / "venv" / "Scripts" / "python.exe"
+        py_exec = str(venv_py) if venv_py.is_file() else sys.executable
+        script_path = str(BASE_DIR / "face_monitor.py")
+        cmd = [py_exec, script_path, "--session", session_id, "--managed"]
+        if headless is None:
+            headless = os.environ.get("GUARDIAN_HEADLESS", "0") == "1"
+        if headless:
+            cmd.append("--headless")
+
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=str(BASE_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+        self.session_id = session_id
+        self.status = "RUNNING"
+        self.started_at = datetime.now().isoformat(timespec="seconds")
+        logger.info("[CameraManager] Started face_monitor.py (PID %d, session=%s)", self.proc.pid, session_id)
+
+    def start(self, session_id="DEMO_SESSION", headless=None):
+        sid = str(session_id or "DEMO_SESSION").strip().upper()
+        if sid == "ALL":
+            sid = "DEMO_SESSION"
+        with self._lock:
+            self._ensure_supervisor()
+            if self.proc is not None and self.proc.poll() is None:
+                if self.session_id == sid:
+                    return {
+                        "ok": True,
+                        "already_running": True,
+                        "pid": self.proc.pid,
+                        "session_id": self.session_id,
+                        "status": self.status
+                    }
+                # Switching session: stop old cleanly first
+                self._terminate_locked()
+
+            self.desired_running = True
+            self.restart_count = 0
+            self.last_error = None
+            try:
+                self._spawn_locked(sid, headless=headless)
+                return {
+                    "ok": True,
+                    "already_running": False,
+                    "pid": self.proc.pid,
+                    "session_id": self.session_id,
+                    "status": self.status
+                }
+            except Exception as exc:
+                self.status = "ERROR"
+                self.last_error = str(exc)
+                self.desired_running = False
+                logger.exception("[CameraManager] Failed to start camera monitor: %s", exc)
+                return {"ok": False, "error": str(exc), "status": "ERROR"}
+
+    def _terminate_locked(self):
+        if self.proc is not None:
+            try:
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+            except Exception as exc:
+                logger.warning("[CameraManager] Error terminating camera process: %s", exc)
+            finally:
+                self.proc = None
+
+    def stop(self):
+        with self._lock:
+            self.desired_running = False
+            self._terminate_locked()
+            self.status = "STOPPED"
+            if self.session_id in live_sessions:
+                live_sessions[self.session_id]["camera_active"] = False
+                live_sessions[self.session_id]["status"] = "STOPPED"
+            logger.info("[CameraManager] Camera monitor stopped.")
+            return {"ok": True, "status": "STOPPED", "session_id": self.session_id}
+
+    def get_status(self):
+        with self._lock:
+            alive = self.proc is not None and self.proc.poll() is None
+            pid = self.proc.pid if alive else None
+            if not alive and self.status == "RUNNING" and not self.desired_running:
+                self.status = "STOPPED"
+            live = live_sessions.get(self.session_id, {})
+            return {
+                "running": alive,
+                "pid": pid,
+                "session_id": self.session_id,
+                "status": "RUNNING" if alive else self.status,
+                "restart_count": self.restart_count,
+                "last_error": self.last_error,
+                "started_at": self.started_at,
+                "camera_active": bool(alive and live.get("camera_active", False)),
+                "camera_backend": live.get("camera_backend", "UNKNOWN"),
+                "camera_index": live.get("camera_index", 0),
+                "is_black_screen": live.get("is_black_screen", False),
+                "inference_ready": live.get("inference_ready", False),
+                "display_fps": live.get("display_fps", 0.0),
+                "inference_fps": live.get("inference_fps", 0.0),
+                "inference_latency_ms": live.get("inference_latency_ms", 0.0),
+                "models": live.get("models", {}),
+                "last_heartbeat": live.get("received_at")
+            }
+
+
+camera_manager = CameraManager()
+atexit.register(camera_manager.stop)
 
 # ---------------------------------------------------------------------------
 # Database Utilities & Migration
@@ -164,7 +345,10 @@ def exam_page():
 def health():
     db_ok = False
     violation_count = 0
+    db_size_kb = 0.0
     try:
+        if DB_PATH.is_file():
+            db_size_kb = round(DB_PATH.stat().st_size / 1024.0, 1)
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM violations")
@@ -173,19 +357,95 @@ def health():
     except Exception as exc:
         logger.error("Health check database probe failed: %s", exc)
 
+    # Evidence storage stats
+    ev_files = 0
+    ev_size_mb = 0.0
+    try:
+        if EVIDENCE_DIR.exists():
+            jpgs = list(EVIDENCE_DIR.glob("*.jpg"))
+            ev_files = len(jpgs)
+            ev_size_mb = round(sum(f.stat().st_size for f in jpgs) / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+
+    # System CPU & RAM telemetry
+    cpu_pct = None
+    ram_pct = None
+    ram_used_mb = None
+    if psutil is not None:
+        try:
+            cpu_pct = round(psutil.cpu_percent(interval=None), 1)
+            vm = psutil.virtual_memory()
+            ram_pct = round(vm.percent, 1)
+            ram_used_mb = round(vm.used / (1024.0 * 1024.0), 0)
+        except Exception:
+            pass
+
+    cam_status = camera_manager.get_status()
+    models_on_disk = {
+        "detector": {"name": "yolov8s.pt" if (BASE_DIR / "yolov8s.pt").is_file() else "yolov8n.pt",
+                     "exists": (BASE_DIR / "yolov8s.pt").is_file() or (BASE_DIR / "yolov8n.pt").is_file(),
+                     "loaded": cam_status.get("models", {}).get("detector", {}).get("loaded", False)},
+        "pose": {"name": "yolov8n-pose.pt",
+                 "exists": (BASE_DIR / "yolov8n-pose.pt").is_file(),
+                 "loaded": cam_status.get("models", {}).get("pose", {}).get("loaded", False)},
+        "classifier": {"name": "guardian_classifier.pt",
+                       "exists": (BASE_DIR / "guardian_classifier.pt").is_file(),
+                       "loaded": cam_status.get("models", {}).get("classifier", {}).get("loaded", False)}
+    }
+
     return jsonify({
         "ok": True,
         "service": "AI Exam & Office Guardian Backend",
         "status": "healthy" if db_ok else "degraded",
+        "uptime_seconds": round(time.monotonic() - SERVER_START_TIME, 1),
+        "api_errors_count": API_ERRORS_COUNT,
         "database": {
             "connected": db_ok,
             "path": str(DB_PATH.name),
+            "size_kb": db_size_kb,
             "total_violations": violation_count
         },
-        "active_sessions": list(live_sessions.keys()),
         "evidence_dir_accessible": EVIDENCE_DIR.exists(),
+        "evidence_storage": {
+            "accessible": EVIDENCE_DIR.exists(),
+            "file_count": ev_files,
+            "total_size_mb": ev_size_mb
+        },
+        "system": {
+            "cpu_percent": cpu_pct,
+            "ram_percent": ram_pct,
+            "ram_used_mb": ram_used_mb
+        },
+        "camera": cam_status,
+        "models": models_on_disk,
+        "active_sessions": list(live_sessions.keys()),
         "timestamp": datetime.now().isoformat(timespec="seconds")
     })
+
+
+# ---------------------------------------------------------------------------
+# Camera Service Control API (Phase 1)
+# ---------------------------------------------------------------------------
+@app.get("/api/camera/status")
+def get_camera_status():
+    return jsonify({"ok": True, **camera_manager.get_status()})
+
+
+@app.post("/api/camera/start")
+def start_camera_service():
+    data = request.get_json(silent=True) or {}
+    session_id = data.get("session_id") or request.args.get("session_id") or "DEMO_SESSION"
+    headless = data.get("headless")
+    res = camera_manager.start(session_id=session_id, headless=headless)
+    code = 200 if res.get("ok") else 500
+    return jsonify(res), code
+
+
+@app.post("/api/camera/stop")
+def stop_camera_service():
+    res = camera_manager.stop()
+    return jsonify(res), 200
 
 # ---------------------------------------------------------------------------
 # Live Monitoring State API
@@ -231,7 +491,16 @@ def update_state():
         "timestamp": str(data.get("timestamp") or now_iso),
         "people": people,
         "people_count": max(0, people_count),
-        "camera_active": True,
+        "camera_active": bool(data.get("camera_active", True)),
+        "camera_index": data.get("camera_index", 0),
+        "camera_backend": data.get("camera_backend", "UNKNOWN"),
+        "is_black_screen": bool(data.get("is_black_screen", False)),
+        "inference_ready": bool(data.get("inference_ready", True)),
+        "detector_failed": bool(data.get("detector_failed", False)),
+        "display_fps": float(data.get("display_fps", 0.0) or 0.0),
+        "inference_fps": float(data.get("inference_fps", 0.0) or 0.0),
+        "inference_latency_ms": float(data.get("inference_latency_ms", 0.0) or 0.0),
+        "models": data.get("models") or {},
         "status": "ACTIVE" if people else "NO_PERSON_DETECTED",
         "received_at": now_iso
     }
@@ -440,13 +709,51 @@ def get_stats():
             )
             high_priority_count = cur.fetchone()[0]
 
-            # Pending review count
+            # Pending / Reviewed / Dismissed counts
+            and_or_where = "AND" if filter_sql else "WHERE"
             cur.execute(
-                f"SELECT COUNT(*) FROM violations {filter_sql} " +
-                ("AND" if filter_sql else "WHERE") + " status = 'PENDING'",
+                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} status = 'PENDING'",
                 params
             )
             pending_count = cur.fetchone()[0]
+
+            cur.execute(
+                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} status = 'REVIEWED'",
+                params
+            )
+            reviewed_count = cur.fetchone()[0]
+
+            cur.execute(
+                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} status = 'DISMISSED'",
+                params
+            )
+            dismissed_count = cur.fetchone()[0]
+
+            # Risk distribution (High >= 40, Medium 20-39, Low < 20)
+            cur.execute(
+                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} score >= 40",
+                params
+            )
+            risk_high = cur.fetchone()[0]
+
+            cur.execute(
+                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} score >= 20 AND score < 40",
+                params
+            )
+            risk_medium = cur.fetchone()[0]
+
+            cur.execute(
+                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} score < 20",
+                params
+            )
+            risk_low = cur.fetchone()[0]
+
+            # Evidence retention count from DB
+            cur.execute(
+                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} evidence_path IS NOT NULL AND evidence_path != ''",
+                params
+            )
+            with_evidence_count = cur.fetchone()[0]
 
             # Category distribution
             cur.execute(
@@ -455,9 +762,9 @@ def get_stats():
             )
             categories = [{"type": row["violation_type"], "count": row["count"]} for row in cur.fetchall()]
 
-            # Timeline of recent 10 events
+            # Timeline of recent 15 events
             cur.execute(
-                f"SELECT id, session_id, user_id, violation_type, score, timestamp FROM violations {filter_sql} ORDER BY id DESC LIMIT 10",
+                f"SELECT id, session_id, user_id, violation_type, score, status, timestamp FROM violations {filter_sql} ORDER BY id DESC LIMIT 15",
                 params
             )
             recent_events = [dict(r) for r in cur.fetchall()]
@@ -472,6 +779,8 @@ def get_stats():
         else:
             active_people = sum(s.get("people_count", 0) for s in live_sessions.values())
 
+        retention_pct = round((with_evidence_count / total_violations) * 100.0, 1) if total_violations > 0 else 100.0
+
         return jsonify({
             "ok": True,
             "session_id": session_id or "ALL",
@@ -480,7 +789,19 @@ def get_stats():
             "total_review_events": total_violations,
             "high_priority_events": high_priority_count,
             "pending_review_count": pending_count,
+            "reviewed_count": reviewed_count,
+            "dismissed_count": dismissed_count,
             "ble_devices_count": ble_count,
+            "risk_distribution": {
+                "high": risk_high,
+                "medium": risk_medium,
+                "low": risk_low
+            },
+            "evidence_stats": {
+                "with_evidence": with_evidence_count,
+                "total_events": total_violations,
+                "retention_pct": retention_pct
+            },
             "category_distribution": categories,
             "recent_events": recent_events,
             "system_health": "ONLINE"
@@ -815,6 +1136,11 @@ if __name__ == "__main__":
     logger.info("   Admin Panel:    http://%s:%d/admin", host, port)
     logger.info("   Student Portal: http://%s:%d/login", host, port)
     logger.info("==================================================")
+
+    # Auto-start managed camera monitoring service once on server startup
+    if os.environ.get("AUTO_START_CAMERA", "1") != "0" and os.environ.get("WERKZEUG_RUN_MAIN") != "false":
+        default_sid = os.environ.get("GUARDIAN_SESSION", "DEMO_SESSION")
+        camera_manager.start(session_id=default_sid)
 
     use_waitress = os.environ.get("USE_WAITRESS", "1") != "0"
     if use_waitress:

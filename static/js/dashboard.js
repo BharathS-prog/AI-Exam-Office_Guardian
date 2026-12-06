@@ -334,9 +334,9 @@ async function fetchDashboardData(forceRefreshAll = false) {
     App.liveState = state;
     App.stats = stats;
 
-    renderMetrics(stats, state);
+    renderMetrics(stats, state, health);
     renderLivePeople(state);
-    updateSystemHealthWidgets(health);
+    updateSystemHealthWidgets(health, state);
 
     // Refresh violations for overview and review events tabs
     if (forceRefreshAll || App.activeTab === 'events' || App.activeTab === 'overview' || App.activeTab === 'analytics') {
@@ -353,7 +353,11 @@ async function fetchDashboardData(forceRefreshAll = false) {
 
   } catch (err) {
     console.error('Polling error:', err);
+    App.clientApiErrors = (App.clientApiErrors || 0) + 1;
     setServerStatus(false);
+    if ($('healthStatusBanner')) {
+      $('healthStatusBanner').innerHTML = `<span style="color:var(--danger);">Backend health probe failed: ${escapeHtml(err.message)}</span>`;
+    }
   } finally {
     App.isPolling = false;
   }
@@ -379,9 +383,52 @@ function setServerStatus(online) {
 }
 
 // ---------------------------------------------------------------------------
-// Render Summary Metrics
+// Camera Service Controls & Summary Metrics (Phase 1)
 // ---------------------------------------------------------------------------
-function renderMetrics(stats, state) {
+async function startCameraMonitoring() {
+  const sid = App.currentSession === 'ALL' ? 'DEMO_SESSION' : App.currentSession;
+  const btn = $('startCameraBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/camera/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sid })
+    });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      showToast(data.already_running ? `Camera already active (PID ${data.pid})` : `Camera monitoring started for ${data.session_id}`, 'success');
+      fetchDashboardData(true);
+    } else {
+      showToast(data.error || 'Failed to start camera monitor', 'danger');
+    }
+  } catch (e) {
+    showToast('Network error starting camera monitor', 'danger');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function stopCameraMonitoring() {
+  const btn = $('stopCameraBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/camera/stop', { method: 'POST' });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      showToast('Camera monitoring stopped.', 'info');
+      fetchDashboardData(true);
+    } else {
+      showToast(data.error || 'Failed to stop camera monitor', 'danger');
+    }
+  } catch (e) {
+    showToast('Network error stopping camera monitor', 'danger');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderMetrics(stats, state, health) {
   $('metricPeopleCount').textContent = stats.people_currently_detected ?? 0;
   $('metricActiveSessions').textContent = stats.active_sessions_count ?? 1;
   $('metricTotalEvents').textContent = stats.total_review_events ?? 0;
@@ -397,14 +444,29 @@ function renderMetrics(stats, state) {
     pendingBadge.style.display = pendingCount > 0 ? 'inline-block' : 'none';
   }
 
+  const camInfo = (health && health.camera) ? health.camera : {};
+  const procRunning = Boolean(camInfo.running);
+  const hasLiveFeed = Boolean((state && state.camera_active) || camInfo.camera_active);
+
   const cameraPill = $('cameraStatusPill');
-  const hasLiveFeed = state && state.camera_active;
-  if (hasLiveFeed) {
-    cameraPill.className = 'status-pill online';
-    cameraPill.innerHTML = '<span class="pulse-dot"></span> STREAM ACTIVE';
-  } else {
-    cameraPill.className = 'status-pill';
-    cameraPill.textContent = 'STANDBY';
+  if (cameraPill) {
+    if (hasLiveFeed) {
+      cameraPill.className = 'status-pill online';
+      cameraPill.innerHTML = `<span class="pulse-dot"></span> STREAM ACTIVE${camInfo.display_fps ? ' • ' + camInfo.display_fps + ' FPS' : ''}`;
+    } else if (procRunning) {
+      cameraPill.className = 'status-pill alert';
+      cameraPill.textContent = 'INITIALIZING CAMERA...';
+    } else {
+      cameraPill.className = 'status-pill';
+      cameraPill.textContent = camInfo.status === 'ERROR' ? 'CAMERA ERROR' : 'STANDBY';
+    }
+  }
+
+  const startBtn = $('startCameraBtn');
+  const stopBtn = $('stopCameraBtn');
+  if (startBtn && stopBtn) {
+    startBtn.style.display = procRunning ? 'none' : 'inline-flex';
+    stopBtn.style.display = procRunning ? 'inline-flex' : 'none';
   }
 
   // Last update timestamp
@@ -693,7 +755,7 @@ function closeLightbox() {
 }
 
 // ---------------------------------------------------------------------------
-// Analytics & Reports Generator (Bug 5 Fix)
+// Analytics & Reports Generator (Phase 2)
 // ---------------------------------------------------------------------------
 function renderAnalytics() {
   const stats = App.stats || {};
@@ -704,9 +766,10 @@ function renderAnalytics() {
     $('analyticsSessionBadge').textContent = `Session: ${App.currentSession}`;
   }
 
+  // 1. Category Frequency Distribution
   if (container) {
     if (categories.length === 0) {
-      container.innerHTML = `<div style="color: var(--text-dim); padding: 20px;">No category records available for session "${escapeHtml(App.currentSession)}".</div>`;
+      container.innerHTML = `<div style="color: var(--text-dim); padding: 12px 0;">No category records available for session "${escapeHtml(App.currentSession)}".</div>`;
     } else {
       const total = categories.reduce((sum, c) => sum + c.count, 0) || 1;
       container.innerHTML = categories.map(cat => {
@@ -726,60 +789,221 @@ function renderAnalytics() {
     }
   }
 
-  // Calculate real metrics from database
-  const totalEvents = stats.total_review_events || App.violations.length || 0;
-  const highPriority = stats.high_priority_events || 0;
+  // 2. Risk Score Distribution
+  const riskBox = $('riskDistributionContainer');
+  if (riskBox) {
+    const rd = stats.risk_distribution || { high: 0, medium: 0, low: 0 };
+    const totalR = (rd.high + rd.medium + rd.low) || 0;
+    if (totalR === 0) {
+      riskBox.innerHTML = `<div style="color: var(--text-dim); padding: 12px 0;">No risk score data for "${escapeHtml(App.currentSession)}".</div>`;
+    } else {
+      const tiers = [
+        { label: 'High Risk (Score >= 40)', count: rd.high, color: 'var(--danger)' },
+        { label: 'Medium Risk (Score 20-39)', count: rd.medium, color: 'var(--warning)' },
+        { label: 'Low Risk (Score < 20)', count: rd.low, color: 'var(--success)' }
+      ];
+      riskBox.innerHTML = tiers.map(t => {
+        const pct = Math.round((t.count / totalR) * 100);
+        return `
+          <div style="margin-bottom: 14px;">
+            <div style="display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px;">
+              <span>${t.label}</span>
+              <span style="font-weight: 700; color: ${t.color};">${t.count} (${pct}%)</span>
+            </div>
+            <div class="risk-meter" style="height: 8px;">
+              <div class="risk-fill" style="width: ${pct}%; background: ${t.color};"></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+
+  // 3. Automated Integrity Insights from real SQLite aggregates
+  const totalEvents = stats.total_review_events ?? 0;
+  const highPriority = stats.high_priority_events ?? 0;
   const highRiskPct = totalEvents > 0 ? Math.round((highPriority / totalEvents) * 100) : 0;
 
-  const evidenceCount = App.violations.filter(v => v.evidence_path || v.evidence_url).length;
-  const evidencePct = totalEvents > 0 ? Math.round((evidenceCount / totalEvents) * 100) : (totalEvents === 0 ? 100 : 0);
+  const evStats = stats.evidence_stats || {};
+  const evidenceCount = evStats.with_evidence ?? App.violations.filter(v => v.evidence_path || v.evidence_url).length;
+  const evidencePct = evStats.retention_pct ?? (totalEvents > 0 ? Math.round((evidenceCount / totalEvents) * 100) : 100);
 
-  const reviewedCount = App.violations.filter(v => v.status === 'REVIEWED').length;
+  const reviewedCount = stats.reviewed_count ?? App.violations.filter(v => v.status === 'REVIEWED').length;
   const reviewedPct = totalEvents > 0 ? Math.round((reviewedCount / totalEvents) * 100) : 0;
 
-  if ($('analyticsHighRiskRatio')) {
-    $('analyticsHighRiskRatio').textContent = `${highRiskPct}%`;
-  }
-  if ($('analyticsHighRiskDesc')) {
-    $('analyticsHighRiskDesc').textContent = `${highPriority} of ${totalEvents} signals flagged as high priority (score >= 40 or phone detected).`;
+  if ($('analyticsHighRiskRatio')) $('analyticsHighRiskRatio').textContent = `${highRiskPct}%`;
+  if ($('analyticsHighRiskDesc')) $('analyticsHighRiskDesc').textContent = `${highPriority} of ${totalEvents} signals flagged as high priority (score >= 50 or review required).`;
+  if ($('analyticsEvidenceRetention')) $('analyticsEvidenceRetention').textContent = `${evidencePct}% Retained`;
+  if ($('analyticsEvidenceDesc')) $('analyticsEvidenceDesc').textContent = `${evidenceCount} of ${totalEvents} flagged candidate frames have JPG evidence saved.`;
+  if ($('analyticsReviewCoverage')) $('analyticsReviewCoverage').textContent = `${reviewedPct}%`;
+  if ($('analyticsReviewDesc')) $('analyticsReviewDesc').textContent = `${reviewedCount} of ${totalEvents} events verified by proctor.`;
+
+  // 4. Event Timeline
+  const timelineBox = $('analyticsTimelineContainer');
+  if (timelineBox) {
+    const recent = stats.recent_events || [];
+    if (recent.length === 0) {
+      timelineBox.innerHTML = `<div style="color: var(--text-dim);">No recent events in "${escapeHtml(App.currentSession)}".</div>`;
+    } else {
+      timelineBox.innerHTML = recent.map(ev => `
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-subtle); font-size:12px;">
+          <div>
+            <strong style="color:var(--accent-cyan);">#${ev.id}</strong>
+            <span style="margin-left:6px;">${escapeHtml(ev.user_id)}</span>
+            <div style="color:var(--text-muted); font-size:11px;">${escapeHtml(ev.violation_type)}</div>
+          </div>
+          <div style="text-align:right;">
+            <div style="font-weight:700;">Score ${ev.score}</div>
+            <div style="color:var(--text-dim); font-size:11px;">${formatDate(ev.timestamp)}</div>
+          </div>
+        </div>
+      `).join('');
+    }
   }
 
-  if ($('analyticsEvidenceRetention')) {
-    $('analyticsEvidenceRetention').textContent = `${evidencePct}% Retained`;
-  }
-  if ($('analyticsEvidenceDesc')) {
-    $('analyticsEvidenceDesc').textContent = `${evidenceCount} of ${totalEvents} flagged candidate frames have on-disk JPG evidence.`;
-  }
-
-  if ($('analyticsReviewCoverage')) {
-    $('analyticsReviewCoverage').textContent = `${reviewedPct}%`;
-  }
-  if ($('analyticsReviewDesc')) {
-    $('analyticsReviewDesc').textContent = `${reviewedCount} of ${totalEvents} events verified by proctor.`;
+  // 5. Session Comparison
+  const compBox = $('analyticsSessionComparisonContainer');
+  if (compBox) {
+    const sessions = App.sessions || [];
+    if (sessions.length === 0) {
+      compBox.innerHTML = `<div style="color: var(--text-dim);">No sessions available to compare.</div>`;
+    } else {
+      compBox.innerHTML = sessions.map(s => `
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-subtle); font-size:12px;">
+          <div>
+            <strong style="color:#fff;">${escapeHtml(s.session_id)}</strong>
+            <div style="color:var(--text-dim); font-size:11px;">Last: ${formatDate(s.last_activity)}</div>
+          </div>
+          <div style="text-align:right;">
+            <span class="status-pill ${s.is_active ? 'online' : ''}" style="font-size:11px;">${s.violation_count} events</span>
+          </div>
+        </div>
+      `).join('');
+    }
   }
 }
 
+function exportAnalyticsCSV() {
+  const rows = App.violations || [];
+  if (rows.length === 0) {
+    showToast('No events available to export for this session.', 'info');
+    return;
+  }
+  const headers = ['id', 'session_id', 'user_id', 'violation_type', 'score', 'status', 'timestamp', 'evidence_path'];
+  const csvLines = [headers.join(',')];
+  rows.forEach(r => {
+    const vals = headers.map(h => `"${String(r[h] ?? '').replace(/"/g, '""')}"`);
+    csvLines.push(vals.join(','));
+  });
+  const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `guardian_events_${App.currentSession}.csv`;
+  link.click();
+  showToast(`Exported ${rows.length} events to CSV.`, 'success');
+}
+
 // ---------------------------------------------------------------------------
-// System Health Widgets
+// System Health Widgets (Phase 2)
 // ---------------------------------------------------------------------------
-function updateSystemHealthWidgets(health) {
+function updateSystemHealthWidgets(health, state) {
+  if (!health) return;
+  const cam = health.camera || {};
+  const models = health.models || {};
+  const db = health.database || {};
+  const ev = health.evidence_storage || {};
+  const sys = health.system || {};
+
+  if ($('healthStatusBanner')) {
+    $('healthStatusBanner').innerHTML = `System Status: <strong style="color:var(--success);">${escapeHtml((health.status || 'healthy').toUpperCase())}</strong> &bull; Probed at ${formatTime(health.timestamp)}`;
+  }
+
+  if ($('shBackendStatus')) {
+    $('shBackendStatus').textContent = health.ok ? 'Online (Flask/Waitress)' : 'Degraded';
+    $('shBackendStatus').style.color = health.ok ? 'var(--success)' : 'var(--danger)';
+  }
+  if ($('shUptime')) {
+    const up = health.uptime_seconds ?? 0;
+    $('shUptime').textContent = up >= 60 ? `${Math.floor(up / 60)}m ${Math.round(up % 60)}s` : `${Math.round(up)}s`;
+  }
+  if ($('shApiErrors')) {
+    $('shApiErrors').textContent = (health.api_errors_count || 0) + (App.clientApiErrors || 0);
+  }
+
+  if ($('shCameraStatus')) {
+    if (cam.camera_active) {
+      $('shCameraStatus').textContent = 'Streaming Active';
+      $('shCameraStatus').style.color = 'var(--success)';
+    } else if (cam.running) {
+      $('shCameraStatus').textContent = `Process Running (${cam.status})`;
+      $('shCameraStatus').style.color = 'var(--warning)';
+    } else {
+      $('shCameraStatus').textContent = cam.status || 'Stopped';
+      $('shCameraStatus').style.color = cam.status === 'ERROR' ? 'var(--danger)' : 'var(--text-muted)';
+    }
+  }
+  if ($('shCameraDetail')) {
+    $('shCameraDetail').textContent = `PID: ${cam.pid ?? '—'} • Backend: ${cam.camera_backend || '—'} • Restarts: ${cam.restart_count ?? 0}`;
+  }
+
+  if ($('shYoloStatus')) {
+    const det = models.detector || {};
+    const pose = models.pose || {};
+    $('shYoloStatus').textContent = det.loaded ? 'Loaded & Active' : (det.exists ? 'Ready on Disk' : 'Missing');
+    $('shYoloStatus').style.color = det.loaded ? 'var(--success)' : (det.exists ? 'var(--accent-cyan)' : 'var(--danger)');
+    if ($('shYoloDetail')) {
+      $('shYoloDetail').textContent = `Detector: ${det.name || 'yolov8s.pt'} • Pose: ${pose.loaded ? 'Loaded' : (pose.exists ? 'Ready' : 'Missing')}`;
+    }
+  }
+
+  if ($('shClassifierStatus')) {
+    const cls = models.classifier || {};
+    $('shClassifierStatus').textContent = cls.loaded ? 'Loaded & Active' : (cls.exists ? 'Ready on Disk' : 'Missing');
+    $('shClassifierStatus').style.color = cls.loaded ? 'var(--success)' : (cls.exists ? 'var(--accent-cyan)' : 'var(--danger)');
+    if ($('shClassifierDetail')) {
+      $('shClassifierDetail').textContent = `${cls.name || 'guardian_classifier.pt'} • 6-Class Verifier`;
+    }
+  }
+
   if ($('shDbStatus')) {
-    $('shDbStatus').textContent = health.database && health.database.connected ? 'Connected (SQLite)' : 'Error';
-    $('shDbStatus').style.color = health.database && health.database.connected ? 'var(--success)' : 'var(--danger)';
+    $('shDbStatus').textContent = db.connected ? 'Connected (SQLite)' : 'Error';
+    $('shDbStatus').style.color = db.connected ? 'var(--success)' : 'var(--danger)';
   }
-  if ($('shTotalViolations')) {
-    $('shTotalViolations').textContent = health.database ? health.database.total_violations : '—';
-  }
+  if ($('shTotalViolations')) $('shTotalViolations').textContent = db.total_violations ?? '—';
+  if ($('shDbSize')) $('shDbSize').textContent = db.size_kb != null ? `${db.size_kb} KB` : '—';
+
   if ($('shEvidenceDir')) {
-    $('shEvidenceDir').textContent = health.evidence_dir_accessible ? 'Available & Writable' : 'Unavailable';
-    $('shEvidenceDir').style.color = health.evidence_dir_accessible ? 'var(--success)' : 'var(--danger)';
+    $('shEvidenceDir').textContent = ev.accessible ? 'Available & Writable' : 'Unavailable';
+    $('shEvidenceDir').style.color = ev.accessible ? 'var(--success)' : 'var(--danger)';
   }
+  if ($('shEvidenceDetail')) {
+    $('shEvidenceDetail').textContent = `Files: ${ev.file_count ?? 0} JPGs • Size: ${ev.total_size_mb ?? 0} MB`;
+  }
+
+  if ($('shCpuRam')) {
+    const cpuTxt = sys.cpu_percent != null ? `${sys.cpu_percent}% CPU` : 'N/A';
+    const ramTxt = sys.ram_percent != null ? `${sys.ram_percent}% RAM` : 'N/A';
+    $('shCpuRam').textContent = `${cpuTxt} / ${ramTxt}`;
+  }
+  if ($('shRamDetail')) {
+    $('shRamDetail').textContent = sys.ram_used_mb != null ? `System Memory Used: ${sys.ram_used_mb} MB` : 'psutil telemetry';
+  }
+
+  if ($('shFpsLatency')) {
+    const dfps = cam.display_fps || (state && state.display_fps) || 0;
+    const ifps = cam.inference_fps || (state && state.inference_fps) || 0;
+    const lat = cam.inference_latency_ms || (state && state.inference_latency_ms) || 0;
+    $('shFpsLatency').textContent = dfps > 0 ? `${dfps} FPS / ${lat} ms` : 'Standby';
+    if ($('shFpsDetail')) {
+      $('shFpsDetail').textContent = `Preview: ${dfps} FPS • Inference: ${ifps} FPS (${lat} ms)`;
+    }
+  }
+
   if ($('shServerTimestamp')) {
-    $('shServerTimestamp').textContent = formatTime(health.timestamp);
+    $('shServerTimestamp').textContent = formatTime(cam.last_heartbeat || health.timestamp);
   }
   if ($('shBleDevices') && App.stats) {
-    const bleCount = App.stats.ble_devices_count ?? 0;
-    $('shBleDevices').textContent = `${bleCount} Detected Signals`;
+    $('shBleDevices').textContent = `${App.stats.ble_devices_count ?? 0} Detected`;
   }
 }
 

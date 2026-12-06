@@ -52,26 +52,20 @@ def start_project():
     print(f"\n[2/3] Opening Enterprise Dashboard: {dashboard_url}")
     webbrowser.open(dashboard_url)
 
-    # 3. Start Camera Monitor in foreground
-    print("\n[3/3] Launching AI Computer Vision Monitor (face_monitor.py)...")
-    print("      Shortcuts: 'Q': Exit | 'B': Debug HUD | 'S': Snap | 'C': Cam | 'D': Dashboard")
+    # 3. Backend manages the single Camera Monitor subprocess automatically
+    print("\n[3/3] Guardian Backend & Managed Camera Monitor are active.")
+    print("      Use Dashboard Start/Stop controls or press Ctrl+C here to shut down.")
     print("-" * 60 + "\n")
 
-    forward_args = sys.argv[1:]
-    monitor_cmd = [py_exec, "face_monitor.py"]
-    if not any(arg in ("--session", "-s") for arg in forward_args):
-        monitor_cmd.extend(["--session", "DEMO_SESSION"])
-    monitor_cmd.extend(forward_args)
-
     try:
-        subprocess.call(monitor_cmd, cwd=str(BASE_DIR))
+        server_proc.wait()
     except KeyboardInterrupt:
         print("\n[STOP] Received shutdown signal.")
     finally:
-        print("\nShutting down backend server...")
+        print("\nShutting down backend server and managed camera...")
         server_proc.terminate()
         try:
-            server_proc.wait(timeout=3)
+            server_proc.wait(timeout=4)
         except subprocess.TimeoutExpired:
             server_proc.kill()
         print("[DONE] AI Exam & Office Guardian shutdown complete.\n")

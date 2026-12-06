@@ -79,7 +79,7 @@
     <div class="sidebar-footer">
       <div class="system-status-indicator">
         <div class="pulse-dot" id="statusPulseDot"></div>
-        <span>Core Engine: <strong style="color:var(--text-main);">YOLOv8n</strong></span>
+        <span>Core Engine: <strong style="color:var(--text-main);">YOLOv8s + Pose</strong></span>
       </div>
     </div>
   </aside>
@@ -107,10 +107,17 @@
           </select>
         </div>
 
-        <!-- Camera Pill -->
+        <!-- Camera Pill & Controls -->
         <div class="status-pill" id="cameraStatusPill">
           STANDBY
         </div>
+
+        <button class="btn btn-primary btn-sm" id="startCameraBtn" onclick="startCameraMonitoring()" title="Start Camera Monitoring">
+          Start Monitoring
+        </button>
+        <button class="btn btn-secondary btn-sm" id="stopCameraBtn" onclick="stopCameraMonitoring()" title="Stop Camera Monitoring" style="display:none; border-color:var(--danger); color:var(--danger);">
+          Stop Monitoring
+        </button>
 
         <!-- Backend Connectivity Pill -->
         <div class="status-pill online" id="serverStatusPill">
@@ -460,26 +467,41 @@
                 <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 Download Official PDF Audit Report
               </button>
+              <button class="btn btn-secondary btn-sm" onclick="exportAnalyticsCSV()">
+                Export CSV
+              </button>
               <button class="btn btn-secondary btn-sm" onclick="window.print()">
                 Print View
               </button>
             </div>
           </div>
           <div class="panel-body">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
               <h4 style="font-size:14px; text-transform:uppercase; color:var(--text-muted); margin:0;">
-                Category Frequency Breakdown
+                Category Frequency &amp; Risk Distribution
               </h4>
               <span id="analyticsSessionBadge" class="status-pill online" style="font-size:11px;">Session: DEMO_SESSION</span>
             </div>
-            <div id="categoryBreakdownContainer" style="max-width:600px; margin-bottom:30px;">
-              <!-- Rendered via JS -->
+
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap:24px; margin-bottom:30px;">
+              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase; margin-bottom:12px;">Violation Category Distribution</div>
+                <div id="categoryBreakdownContainer">
+                  <div style="color:var(--text-dim); padding:12px 0;">Loading analytics...</div>
+                </div>
+              </div>
+              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase; margin-bottom:12px;">Risk Score Distribution</div>
+                <div id="riskDistributionContainer">
+                  <div style="color:var(--text-dim); padding:12px 0;">Loading risk distribution...</div>
+                </div>
+              </div>
             </div>
 
             <h4 style="font-size:14px; margin-bottom:12px; text-transform:uppercase; color:var(--text-muted);">
               Automated Integrity Insights
             </h4>
-            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap:16px;">
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap:16px; margin-bottom:30px;">
               <div style="background:var(--bg-card); padding:16px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
                 <div style="font-size:12px; color:var(--text-dim);">High Risk Signal Ratio</div>
                 <div style="font-size:24px; font-weight:800; color:var(--danger); margin-top:6px;" id="analyticsHighRiskRatio">
@@ -490,7 +512,7 @@
               <div style="background:var(--bg-card); padding:16px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
                 <div style="font-size:12px; color:var(--text-dim);">Evidence Integrity</div>
                 <div style="font-size:24px; font-weight:800; color:var(--success); margin-top:6px;" id="analyticsEvidenceRetention">
-                  100% Retained
+                  —
                 </div>
                 <div style="font-size:12px; color:var(--text-muted); margin-top:4px;" id="analyticsEvidenceDesc">Calculating retention...</div>
               </div>
@@ -500,6 +522,21 @@
                   0%
                 </div>
                 <div style="font-size:12px; color:var(--text-muted); margin-top:4px;" id="analyticsReviewDesc">Calculating review coverage...</div>
+              </div>
+            </div>
+
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap:24px;">
+              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase; margin-bottom:12px;">Recent Event Timeline</div>
+                <div id="analyticsTimelineContainer" style="max-height:260px; overflow-y:auto;">
+                  <div style="color:var(--text-dim);">Loading timeline...</div>
+                </div>
+              </div>
+              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase; margin-bottom:12px;">Session Comparison</div>
+                <div id="analyticsSessionComparisonContainer" style="max-height:260px; overflow-y:auto;">
+                  <div style="color:var(--text-dim);">Loading session comparison...</div>
+                </div>
               </div>
             </div>
           </div>
@@ -516,37 +553,67 @@
               <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
               Infrastructure Diagnostics &amp; Health Probe
             </div>
+            <button class="btn btn-secondary btn-sm" onclick="fetchDashboardData(true)">
+              Run Health Probe
+            </button>
           </div>
           <div class="panel-body">
-            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:16px;">
+            <div id="healthStatusBanner" style="margin-bottom:16px; font-size:13px; color:var(--text-muted);">
+              Probing backend, camera service, models, and database...
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap:16px;">
+              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Backend Server</div>
+                <div style="font-size:18px; font-weight:700; margin-top:6px;" id="shBackendStatus">—</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">Uptime: <strong id="shUptime" style="color:#fff;">—</strong> &bull; API Errors: <strong id="shApiErrors" style="color:#fff;">0</strong></div>
+              </div>
+
+              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Camera Service</div>
+                <div style="font-size:18px; font-weight:700; margin-top:6px;" id="shCameraStatus">—</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;" id="shCameraDetail">PID: — &bull; Backend: —</div>
+              </div>
+
+              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">YOLO Object &amp; Pose Models</div>
+                <div style="font-size:18px; font-weight:700; color:var(--accent-cyan); margin-top:6px;" id="shYoloStatus">—</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;" id="shYoloDetail">Detector &amp; Pose status</div>
+              </div>
+
+              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Guardian Classifier</div>
+                <div style="font-size:18px; font-weight:700; color:var(--accent-cyan); margin-top:6px;" id="shClassifierStatus">—</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;" id="shClassifierDetail">guardian_classifier.pt</div>
+              </div>
+
               <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
                 <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Database Subsystem</div>
-                <div style="font-size:18px; font-weight:700; margin-top:6px;" id="shDbStatus">Connected (SQLite)</div>
-                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">Total database records: <strong id="shTotalViolations" style="color:#fff;">—</strong></div>
+                <div style="font-size:18px; font-weight:700; margin-top:6px;" id="shDbStatus">—</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">Records: <strong id="shTotalViolations" style="color:#fff;">—</strong> &bull; Size: <strong id="shDbSize" style="color:#fff;">—</strong></div>
               </div>
 
               <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
-                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Storage &amp; Evidence Directory</div>
-                <div style="font-size:18px; font-weight:700; margin-top:6px;" id="shEvidenceDir">Available &amp; Writable</div>
-                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">Path: <code>/evidence</code> (Securely isolated)</div>
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Evidence Storage</div>
+                <div style="font-size:18px; font-weight:700; margin-top:6px;" id="shEvidenceDir">—</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;" id="shEvidenceDetail">Files: — &bull; Size: —</div>
               </div>
 
               <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
-                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Model Architecture</div>
-                <div style="font-size:18px; font-weight:700; color:var(--accent-cyan); margin-top:6px;">YOLOv8 Nano (yolov8n.pt)</div>
-                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">Ultralytics 8.4+ &bull; OpenCV 4.13+</div>
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">CPU &amp; Memory Usage</div>
+                <div style="font-size:18px; font-weight:700; color:var(--text-main); margin-top:6px;" id="shCpuRam">—</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;" id="shRamDetail">Host telemetry</div>
               </div>
 
               <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
-                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Server Heartbeat</div>
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Vision FPS &amp; Latency</div>
+                <div style="font-size:18px; font-weight:700; color:var(--accent-cyan); margin-top:6px;" id="shFpsLatency">—</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;" id="shFpsDetail">Preview FPS &amp; Inference latency</div>
+              </div>
+
+              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
+                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Last Heartbeat</div>
                 <div style="font-size:18px; font-weight:700; color:var(--text-main); margin-top:6px;" id="shServerTimestamp">—</div>
-                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">Threaded Flask Server &bull; WSGI Capable</div>
-              </div>
-
-              <div style="background:var(--bg-card); padding:18px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
-                <div style="font-size:12px; color:var(--text-dim); text-transform:uppercase;">Hardware IoT / ESP32 BLE Scanner</div>
-                <div style="font-size:18px; font-weight:700; color:var(--accent-cyan); margin-top:6px;" id="shBleDevices">Active Telemetry</div>
-                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">Endpoint: <code>POST /api/device</code> &bull; BLEScan</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">BLE Signals: <strong id="shBleDevices" style="color:#fff;">0</strong></div>
               </div>
             </div>
           </div>

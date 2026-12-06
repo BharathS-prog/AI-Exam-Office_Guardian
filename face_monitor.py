@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import queue
+import signal
 import base64
 import atexit
 import argparse
@@ -378,7 +379,8 @@ class GuardianMonitor:
     def __init__(self, session_id="DEMO_SESSION", server_url=DEFAULT_SERVER_URL,
                  camera_index=DEFAULT_CAMERA_INDEX, model_path=DETECTOR_MODEL_PATH,
                  headless=False, test_frames=0, enable_head_pose=True,
-                 debug=False, save_debug_frames=False, conf_threshold=PHONE_CONFIDENCE):
+                 debug=False, save_debug_frames=False, conf_threshold=PHONE_CONFIDENCE,
+                 managed=False):
         self.session_id = str(session_id).strip().upper() or "DEMO_SESSION"
         self.server_url = server_url.rstrip("/")
         self.camera_index = camera_index
@@ -392,6 +394,7 @@ class GuardianMonitor:
         self.debug_mode = debug
         self.save_debug_frames = save_debug_frames
         self.conf_threshold = conf_threshold
+        self.managed = managed
 
         self.person_states = {}
         self.cam = None
@@ -403,11 +406,17 @@ class GuardianMonitor:
         self.latest_people = []
         self.latest_annotated_objects = []
         self.latest_rejections = deque(maxlen=6)
+        self.display_fps = 0.0
         self.inference_fps = 0.0
         self.inference_latency_ms = 0.0
         self.inference_ready = False
         self.detector_failed = False
         self.last_inference_time = 0.0
+        self.models_status = {
+            "detector": {"name": os.path.basename(self.model_path), "loaded": False},
+            "pose": {"name": os.path.basename(self.pose_model_path), "loaded": False},
+            "classifier": {"name": os.path.basename(self.classifier_model_path), "loaded": False}
+        }
 
         # Network Queue
         self.network_queue = queue.Queue(maxsize=30)
@@ -473,10 +482,20 @@ class GuardianMonitor:
         self.enqueue_network("/api/violation", payload)
 
     def send_live_state(self, current_people):
+        cam_active = bool(self.cam and self.cam.isOpened()) or self.simulating
         payload = {
             "session_id": self.session_id,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "camera_active": True,
+            "camera_active": cam_active,
+            "camera_index": self.cam.src if self.cam else self.camera_index,
+            "camera_backend": self.cam.backend_name if self.cam else "NONE",
+            "is_black_screen": bool(getattr(self.cam, "is_black_screen", False)),
+            "inference_ready": self.inference_ready,
+            "detector_failed": self.detector_failed,
+            "display_fps": round(self.display_fps, 1),
+            "inference_fps": round(self.inference_fps, 1),
+            "inference_latency_ms": round(self.inference_latency_ms, 1),
+            "models": self.models_status,
             "people_count": len(current_people),
             "people": current_people
         }
@@ -581,6 +600,7 @@ class GuardianMonitor:
         # Load models
         try:
             det_model = YOLO(self.model_path)
+            self.models_status["detector"]["loaded"] = True
             logger.info("YOLO Detector loaded.")
         except Exception as exc:
             logger.error("Failed to load detector '%s': %s", self.model_path, exc)
@@ -591,6 +611,7 @@ class GuardianMonitor:
         if os.path.isfile(self.pose_model_path):
             try:
                 pose_model = YOLO(self.pose_model_path)
+                self.models_status["pose"]["loaded"] = True
                 logger.info("YOLO Pose Action model loaded.")
             except Exception as exc:
                 logger.warning("Could not load pose model: %s", exc)
@@ -599,6 +620,7 @@ class GuardianMonitor:
         if os.path.isfile(self.classifier_model_path):
             try:
                 classifier_model = YOLO(self.classifier_model_path)
+                self.models_status["classifier"]["loaded"] = True
                 logger.info("Trained Guardian Classifier model loaded.")
             except Exception as exc:
                 logger.warning("Could not load classifier model: %s", exc)
@@ -628,7 +650,7 @@ class GuardianMonitor:
                 # -----------------------------------------------------------
                 skeleton_people = []
                 if pose_model is not None:
-                    pose_res = pose_model(frame, imgsz=INFERENCE_SIZE, conf=0.35, verbose=False)[0]
+                    pose_res = pose_model(frame, imgsz=320, conf=0.35, verbose=False)[0]
                     if pose_res.boxes is not None and len(pose_res.boxes) > 0:
                         for idx, (b, kp) in enumerate(zip(pose_res.boxes, pose_res.keypoints)):
                             coords = [int(v) for v in b.xyxy[0].tolist()]
@@ -780,8 +802,9 @@ class GuardianMonitor:
                                 })
                             continue
 
-                        # Candidate Phone Verified by Classifier
-                        if pred_class == "cell_phone" and pred_conf >= self.conf_threshold:
+                        # Candidate Phone Verified by Classifier (require >= 0.60 when classifier is active)
+                        required_cls_conf = 0.60 if classifier_model is not None else self.conf_threshold
+                        if pred_class == "cell_phone" and pred_conf >= required_cls_conf:
                             annotated_objects.append({
                                 "box": box,
                                 "label": f"SMARTPHONE ({int(pred_conf*100)}%)",
@@ -791,7 +814,7 @@ class GuardianMonitor:
                             })
                             confirmed_phones.append((pred_conf, box))
                         else:
-                            self.latest_rejections.append(f"Phone low conf ({pred_conf:.2f} < {self.conf_threshold:.2f})")
+                            self.latest_rejections.append(f"Phone low conf ({pred_conf:.2f} < {required_cls_conf:.2f})")
 
                 # -----------------------------------------------------------
                 # 3. Person Action Aggregation & Candidate Tracking
@@ -972,15 +995,26 @@ class GuardianMonitor:
             except Exception as exc:
                 logger.error("Inference worker error: %s", exc)
 
-            time.sleep(0.005)
+            time.sleep(0.02)
 
     def run(self):
         logger.info("Initializing AI Guardian Monitor...")
         logger.info("Session ID:  %s", self.session_id)
         logger.info("Server URL:  %s", self.server_url)
 
-        # 1. Guarantee backend server is running and dashboard is active
-        ensure_backend_server(self.server_url)
+        def _handle_sig(signum, frame_arg):
+            logger.info("Received signal %s, shutting down monitor...", signum)
+            self.running = False
+
+        try:
+            signal.signal(signal.SIGTERM, _handle_sig)
+            signal.signal(signal.SIGINT, _handle_sig)
+        except Exception:
+            pass
+
+        # 1. Guarantee backend server is running (skip if managed by server.py)
+        if not self.managed:
+            ensure_backend_server(self.server_url)
 
         # 2. Print dashboard banner and open in default browser
         clean_url = self.server_url.rstrip("/")
@@ -991,7 +1025,7 @@ class GuardianMonitor:
         print("   Shortcuts:      'Q': Exit  |  'C': Switch Camera  |  'D': Open Dashboard")
         print("=" * 65 + "\n")
 
-        if not self.headless and not self.test_frames:
+        if not self.managed and not self.headless and not self.test_frames:
             try:
                 webbrowser.open(f"{clean_url}/")
             except Exception:
@@ -1100,6 +1134,7 @@ class GuardianMonitor:
                 elapsed_fps = now - fps_start
                 if elapsed_fps >= 1.0:
                     display_fps = display_frame_count / elapsed_fps
+                    self.display_fps = display_fps
                     display_frame_count = 0
                     fps_start = now
 
@@ -1203,6 +1238,7 @@ def parse_args():
     parser.add_argument("--camera", "-c", type=int, default=DEFAULT_CAMERA_INDEX, help="Camera device index")
     parser.add_argument("--model", "-m", default=DETECTOR_MODEL_PATH, help="Path to YOLO weights (.pt)")
     parser.add_argument("--headless", action="store_true", help="Run without opening GUI preview window")
+    parser.add_argument("--managed", action="store_true", help="Run as managed subprocess under server.py")
     parser.add_argument("--test-frames", type=int, default=0, help="Run for N frames and exit (for testing)")
     parser.add_argument("--debug", action="store_true", help="Enable on-screen Prediction Debug HUD")
     parser.add_argument("--save-debug-frames", action="store_true", help="Save debug snapshots of candidate/rejected frames")
@@ -1214,7 +1250,7 @@ if __name__ == "__main__":
     args = parse_args()
     sid = args.session
     if not sid:
-        if sys.stdin.isatty():
+        if sys.stdin.isatty() and not args.managed:
             try:
                 sid = input("Enter Session ID [DEMO_SESSION]: ").strip().upper()
             except EOFError:
@@ -1231,6 +1267,7 @@ if __name__ == "__main__":
         test_frames=args.test_frames,
         debug=args.debug,
         save_debug_frames=args.save_debug_frames,
-        conf_threshold=args.conf
+        conf_threshold=args.conf,
+        managed=args.managed
     )
     monitor.run()
