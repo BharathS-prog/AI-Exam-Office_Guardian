@@ -164,22 +164,25 @@ async function loadSessionsList() {
     const sessions = await res.json();
     App.sessions = Array.isArray(sessions) ? sessions : [];
 
-    // 1. Populate topbar select dropdown
+    // 1. Populate topbar select dropdown & analytics session filter
     const select = $('sessionSelect');
-    if (select) {
-      const currentVal = App.currentSession;
-      select.innerHTML = '<option value="ALL">All Sessions (Global)</option>';
+    const anSelect = $('analyticsSessionFilter');
+    [select, anSelect].forEach(sel => {
+      if (!sel) return;
+      const currentVal = sel === select ? App.currentSession : (sel.value || App.currentSession);
+      sel.innerHTML = '<option value="ALL">All Sessions (Global)</option>';
       let foundCurrent = false;
 
       App.sessions.forEach(s => {
         const opt = document.createElement('option');
         opt.value = s.session_id;
-        opt.textContent = `${s.session_id} (${s.violation_count} events${s.is_active ? ' • LIVE' : ''})`;
+        const typeTag = s.session_type === 'OFFICE' ? 'OFFICE' : 'EXAM';
+        opt.textContent = `${s.session_id} [${typeTag}] (${s.violation_count} events${s.is_active ? ' • LIVE' : ''})`;
         if (s.session_id === currentVal) {
           opt.selected = true;
           foundCurrent = true;
         }
-        select.appendChild(opt);
+        sel.appendChild(opt);
       });
 
       if (!foundCurrent && currentVal !== 'ALL') {
@@ -187,8 +190,16 @@ async function loadSessionsList() {
         opt.value = currentVal;
         opt.textContent = `${currentVal} (Selected)`;
         opt.selected = true;
-        select.appendChild(opt);
+        sel.appendChild(opt);
       }
+    });
+
+    // Update active session type badge
+    const curSess = App.sessions.find(s => s.session_id === App.currentSession);
+    if ($('liveSessionTypeBadge')) {
+      const stype = curSess ? curSess.session_type : 'EXAM';
+      $('liveSessionTypeBadge').textContent = `${stype} SESSION`;
+      $('liveSessionTypeBadge').className = stype === 'OFFICE' ? 'status-pill alert' : 'status-pill online';
     }
 
     // 2. Render cards on Sessions tab
@@ -223,52 +234,194 @@ function renderSessionsView(sessions) {
   container.innerHTML = sessions.map(s => {
     const isCurrent = (s.session_id === App.currentSession);
     const borderStyle = isCurrent ? 'border: 2px solid var(--accent-cyan); box-shadow: 0 0 16px rgba(0, 242, 254, 0.16);' : 'border: 1px solid var(--border-subtle);';
+    const stype = s.session_type || 'EXAM';
+    const statusLabel = s.status || (s.is_active ? 'ACTIVE' : 'COMPLETED');
+    const statusPillClass = statusLabel === 'ACTIVE' ? 'online' : (statusLabel === 'PAUSED' ? 'alert' : '');
 
     return `
-      <div style="position: relative; ${borderStyle} padding: 20px; border-radius: var(--radius-sm); background: var(--bg-surface); display: flex; flex-direction: column; justify-content: space-between;">
+      <div style="position: relative; ${borderStyle} padding: 18px; border-radius: var(--radius-sm); background: var(--bg-surface); display: flex; flex-direction: column; justify-content: space-between;">
         <div>
-          <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;">
+          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 10px;">
             <div>
-              <div style="font-size: 16px; font-weight: 800; color: #fff; letter-spacing: 0.5px;">${escapeHtml(s.session_id)}</div>
-              <div style="font-size: 11px; margin-top: 3px;">
-                ${s.is_active ? '<span style="color:var(--success); font-weight:700;">● LIVE TELEMETRY STREAM</span>' : '<span style="color:var(--text-dim);">Archived Session</span>'}
+              <div style="font-size: 15px; font-weight: 800; color: #fff; letter-spacing: 0.4px;">${escapeHtml(s.session_name || s.session_id)}</div>
+              <div style="font-size: 11px; color: var(--text-dim); margin-top: 2px;">
+                ID: <strong style="color:var(--accent-cyan);">${escapeHtml(s.session_id)}</strong> &bull;
+                <span style="color:${stype === 'OFFICE' ? 'var(--warning)' : 'var(--accent-cyan)'}; font-weight:700;">${escapeHtml(stype)}</span> &bull;
+                ${s.duration_minutes || 60}m
               </div>
             </div>
-            ${isCurrent ? '<span class="status-pill online" style="font-size: 10px; padding: 3px 8px;">CURRENT</span>' : ''}
+            <span class="status-pill ${statusPillClass}" style="font-size: 10px; padding: 3px 8px;">${escapeHtml(statusLabel)}</span>
           </div>
 
-          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 16px 0; padding: 12px; background: var(--bg-card); border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);">
+          <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0; padding: 10px; background: var(--bg-card); border-radius: var(--radius-sm); border: 1px solid var(--border-subtle);">
             <div>
-              <div style="font-size: 11px; color: var(--text-dim); text-transform: uppercase;">Total Events</div>
-              <div style="font-size: 18px; font-weight: 700; color: var(--accent-cyan); margin-top: 2px;">${s.violation_count}</div>
+              <div style="font-size: 10px; color: var(--text-dim); text-transform: uppercase;">Events</div>
+              <div style="font-size: 16px; font-weight: 700; color: var(--accent-cyan); margin-top: 2px;">${s.violation_count}</div>
             </div>
             <div>
-              <div style="font-size: 11px; color: var(--text-dim); text-transform: uppercase;">Active Viewers</div>
-              <div style="font-size: 18px; font-weight: 700; color: var(--text-main); margin-top: 2px;">${s.people_count > 0 ? s.people_count : '—'}</div>
+              <div style="font-size: 10px; color: var(--text-dim); text-transform: uppercase;">${escapeHtml(s.subject_label || 'Subjects')}</div>
+              <div style="font-size: 16px; font-weight: 700; color: var(--text-main); margin-top: 2px;">${s.candidate_count ?? 0}</div>
             </div>
-            <div style="grid-column: 1 / -1; border-top: 1px solid var(--border-subtle); padding-top: 8px;">
-              <div style="font-size: 11px; color: var(--text-dim);">Last Active: <strong style="color:var(--text-muted); font-weight:600;">${formatDate(s.last_activity)}</strong></div>
+            <div>
+              <div style="font-size: 10px; color: var(--text-dim); text-transform: uppercase;">Live</div>
+              <div style="font-size: 16px; font-weight: 700; color: var(--success); margin-top: 2px;">${s.people_count > 0 ? s.people_count : '—'}</div>
+            </div>
+            <div style="grid-column: 1 / -1; border-top: 1px solid var(--border-subtle); padding-top: 6px; font-size: 11px; color: var(--text-dim);">
+              Start: <strong style="color:var(--text-muted);">${formatDate(s.started_at || s.first_activity)}</strong>
+              ${s.ended_at ? `<br>End: <strong style="color:var(--text-muted);">${formatDate(s.ended_at)}</strong>` : ''}
             </div>
           </div>
         </div>
 
-        <div style="display: flex; gap: 8px; margin-top: 12px;">
+        <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px;">
           ${isCurrent ? `
-            <button class="btn btn-secondary btn-sm" style="flex: 1; pointer-events: none; opacity: 0.8;" disabled>
-              ✓ Selected
-            </button>
+            <button class="btn btn-secondary btn-sm" style="flex: 1; pointer-events: none; opacity: 0.8;" disabled>✓ Active View</button>
           ` : `
-            <button class="btn btn-primary btn-sm" style="flex: 1;" onclick="handleSessionChange('${escapeHtml(s.session_id)}'); showToast('Switched to session ${escapeHtml(s.session_id)}', 'info');">
-              Switch &amp; View
-            </button>
+            <button class="btn btn-primary btn-sm" style="flex: 1;" onclick="handleSessionChange('${escapeHtml(s.session_id)}'); showToast('Switched to ${escapeHtml(s.session_id)}', 'info');">Switch &amp; View</button>
           `}
-          <button class="btn btn-secondary btn-sm" title="Download Official PDF Audit Report" onclick="window.open('/api/report/${encodeURIComponent(s.session_id)}/pdf', '_blank')">
-            PDF Report &nearr;
-          </button>
+          <button class="btn btn-secondary btn-sm" onclick="openSessionDetails('${escapeHtml(s.session_id)}')">Details</button>
+          ${statusLabel === 'ACTIVE' ? `
+            <button class="btn btn-secondary btn-sm" onclick="sessionLifecycleAction('${escapeHtml(s.session_id)}', 'pause')">Pause</button>
+            <button class="btn btn-danger btn-sm" onclick="sessionLifecycleAction('${escapeHtml(s.session_id)}', 'complete')">Stop</button>
+          ` : (statusLabel === 'PAUSED' ? `
+            <button class="btn btn-success btn-sm" onclick="sessionLifecycleAction('${escapeHtml(s.session_id)}', 'resume')">Resume</button>
+            <button class="btn btn-danger btn-sm" onclick="sessionLifecycleAction('${escapeHtml(s.session_id)}', 'complete')">Stop</button>
+          ` : `
+            <button class="btn btn-success btn-sm" onclick="sessionLifecycleAction('${escapeHtml(s.session_id)}', 'start')">Start</button>
+          `)}
+          <button class="btn btn-secondary btn-sm" title="Download Official PDF Audit Report" onclick="window.open('/api/report/${encodeURIComponent(s.session_id)}/pdf', '_blank')">PDF</button>
         </div>
       </div>
     `;
   }).join('');
+}
+
+function toggleCreateSessionForm(forceState) {
+  const panel = $('createSessionPanel');
+  if (!panel) return;
+  const show = (forceState !== undefined) ? forceState : (panel.style.display === 'none');
+  panel.style.display = show ? 'block' : 'none';
+}
+
+function applySessionTypeDefaults(stype) {
+  const isExam = (stype === 'EXAM');
+  if ($('rulePhone')) $('rulePhone').checked = true;
+  if ($('ruleBook')) $('ruleBook').checked = isExam;
+  if ($('ruleHeadTurn')) $('ruleHeadTurn').checked = isExam;
+  if ($('ruleHandEar')) $('ruleHandEar').checked = isExam;
+  if ($('ruleMultiPerson')) $('ruleMultiPerson').checked = isExam;
+  if ($('ruleBle')) $('ruleBle').checked = true;
+}
+
+async function submitCreateSession(startNow = true) {
+  const name = ($('csName') ? $('csName').value : '').trim();
+  if (!name) {
+    showToast('Please enter a session name.', 'danger');
+    return;
+  }
+  const payload = {
+    session_name: name,
+    session_id: ($('csId') ? $('csId').value : '').trim().toUpperCase(),
+    session_type: $('csType') ? $('csType').value : 'EXAM',
+    duration_minutes: parseInt($('csDuration') ? $('csDuration').value : '60', 10) || 60,
+    start_now: startNow,
+    rules: {
+      detect_phone: $('rulePhone') ? $('rulePhone').checked : true,
+      detect_book_notes: $('ruleBook') ? $('ruleBook').checked : true,
+      detect_head_turn: $('ruleHeadTurn') ? $('ruleHeadTurn').checked : true,
+      detect_hand_to_ear: $('ruleHandEar') ? $('ruleHandEar').checked : true,
+      detect_multi_person: $('ruleMultiPerson') ? $('ruleMultiPerson').checked : true,
+      detect_ble: $('ruleBle') ? $('ruleBle').checked : true
+    }
+  };
+  try {
+    const res = await fetch('/api/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      showToast(data.error || 'Could not create session.', 'danger');
+      return;
+    }
+    showToast(`Session ${data.session_id} (${data.session_type}) created.`, 'success');
+    if ($('csName')) $('csName').value = '';
+    if ($('csId')) $('csId').value = '';
+    toggleCreateSessionForm(false);
+    handleSessionChange(data.session_id);
+  } catch (e) {
+    showToast('Network error creating session.', 'danger');
+  }
+}
+
+async function sessionLifecycleAction(sid, action) {
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action })
+    });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      showToast(`Session ${sid} -> ${data.status}`, 'success');
+      loadSessionsList();
+      fetchDashboardData(true);
+    } else {
+      showToast(data.error || 'Failed to update session.', 'danger');
+    }
+  } catch (e) {
+    showToast('Network error updating session.', 'danger');
+  }
+}
+
+async function openSessionDetails(sid) {
+  const modal = $('sessionDetailModal');
+  const body = $('sdModalBody');
+  if (!modal || !body) return;
+  $('sdSessionId').textContent = sid;
+  body.innerHTML = '<div style="color:var(--text-dim); padding:16px;">Loading session details...</div>';
+  modal.classList.add('open');
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`);
+    const d = await res.json();
+    if (!res.ok || !d.ok) {
+      body.innerHTML = `<div style="color:var(--danger);">Error: ${escapeHtml(d.error || 'Not found')}</div>`;
+      return;
+    }
+    const activeRules = Object.entries(d.rules || {}).filter(([, v]) => v).map(([k]) => k).join(', ') || 'None';
+    body.innerHTML = `
+      <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap:12px; margin-bottom:16px;">
+        <div style="background:var(--bg-card); padding:12px; border-radius:var(--radius-sm);">
+          <div style="font-size:11px; color:var(--text-dim);">TYPE</div>
+          <div style="font-weight:700; color:var(--accent-cyan);">${escapeHtml(d.session_type)}</div>
+        </div>
+        <div style="background:var(--bg-card); padding:12px; border-radius:var(--radius-sm);">
+          <div style="font-size:11px; color:var(--text-dim);">STATUS</div>
+          <div style="font-weight:700;">${escapeHtml(d.status)}</div>
+        </div>
+        <div style="background:var(--bg-card); padding:12px; border-radius:var(--radius-sm);">
+          <div style="font-size:11px; color:var(--text-dim);">DURATION / EVENTS</div>
+          <div style="font-weight:700;">${d.duration_minutes}m / ${d.violation_count} events</div>
+        </div>
+      </div>
+      <div style="font-size:12px; color:var(--text-muted); margin-bottom:14px;">
+        <strong>Active Rules:</strong> ${escapeHtml(activeRules)}<br>
+        <strong>Started:</strong> ${formatDate(d.started_at)} &bull; <strong>Ended:</strong> ${formatDate(d.ended_at)}
+      </div>
+      <h4 style="font-size:12px; text-transform:uppercase; color:var(--text-dim); margin-bottom:8px;">Session History (Latest ${d.events.length})</h4>
+      <div style="max-height:260px; overflow-y:auto; border:1px solid var(--border-subtle); border-radius:var(--radius-sm);">
+        ${d.events.length === 0 ? '<div style="padding:16px; color:var(--text-dim);">No events recorded for this session.</div>' : d.events.map(ev => `
+          <div style="display:flex; justify-content:space-between; padding:8px 12px; border-bottom:1px solid var(--border-subtle); font-size:12px;">
+            <div><strong>#${ev.id}</strong> ${escapeHtml(ev.user_id)} &mdash; ${escapeHtml(ev.violation_type)}</div>
+            <div style="color:var(--text-dim);">${ev.score}/100 &bull; ${formatDate(ev.timestamp)}</div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  } catch (e) {
+    body.innerHTML = '<div style="color:var(--danger);">Failed to fetch session details.</div>';
+  }
 }
 
 function handleSessionChange(newSession) {
@@ -287,10 +440,14 @@ function handleSessionChange(newSession) {
     window.history.replaceState({}, '', url);
   } catch (e) {}
 
-  // Sync select element
+  // Sync select elements
   const sel = $('sessionSelect');
   if (sel && sel.value !== App.currentSession) {
     sel.value = App.currentSession;
+  }
+  const anSel = $('analyticsSessionFilter');
+  if (anSel) {
+    anSel.value = App.currentSession;
   }
 
   // Sync session displays across header and tabs
@@ -298,12 +455,13 @@ function handleSessionChange(newSession) {
     $('currentSessionDisplay').textContent = App.currentSession;
   }
   if ($('analyticsSessionBadge')) {
-    $('analyticsSessionBadge').textContent = `Session: ${App.currentSession}`;
+    $('analyticsSessionBadge').textContent = `Scope: ${App.currentSession}`;
   }
 
   // Trigger comprehensive refresh across all sections
   fetchDashboardData(true);
   loadSessionsList();
+  fetchAnalyticsReport();
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +506,7 @@ async function fetchDashboardData(forceRefreshAll = false) {
     }
     // Refresh analytics if on analytics tab or forced
     if (forceRefreshAll || App.activeTab === 'analytics') {
-      renderAnalytics();
+      fetchAnalyticsReport();
     }
 
   } catch (err) {
@@ -755,47 +913,95 @@ function closeLightbox() {
 }
 
 // ---------------------------------------------------------------------------
-// Analytics & Reports Generator (Phase 2)
+// Analytics & Reports Generator (Phase 3B - Real SQLite Filtered API)
 // ---------------------------------------------------------------------------
-function renderAnalytics() {
-  const stats = App.stats || {};
-  const categories = stats.category_distribution || [];
-  const container = $('categoryBreakdownContainer');
+async function fetchAnalyticsReport() {
+  const sessEl = $('analyticsSessionFilter');
+  const sid = (sessEl && sessEl.value) ? sessEl.value : App.currentSession;
+  const startDate = $('analyticsStartDate') ? $('analyticsStartDate').value : '';
+  const endDate = $('analyticsEndDate') ? $('analyticsEndDate').value : '';
+  const evType = $('analyticsEventFilter') ? $('analyticsEventFilter').value : '';
+
+  let url = `/api/analytics?session_id=${encodeURIComponent(sid)}`;
+  if (startDate) url += `&start_date=${encodeURIComponent(startDate)}`;
+  if (endDate) url += `&end_date=${encodeURIComponent(endDate)}`;
+  if (evType) url += `&event_type=${encodeURIComponent(evType)}`;
+
+  try {
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Analytics error');
+    App.analyticsData = data;
+    renderAnalytics(data);
+  } catch (e) {
+    console.error('Analytics fetch failed:', e);
+    if ($('categoryBreakdownContainer')) {
+      $('categoryBreakdownContainer').innerHTML = `<div style="color:var(--danger);">Failed to load analytics: ${escapeHtml(e.message)}</div>`;
+    }
+  }
+}
+
+function resetAnalyticsFilters() {
+  if ($('analyticsSessionFilter')) $('analyticsSessionFilter').value = App.currentSession;
+  if ($('analyticsStartDate')) $('analyticsStartDate').value = '';
+  if ($('analyticsEndDate')) $('analyticsEndDate').value = '';
+  if ($('analyticsEventFilter')) $('analyticsEventFilter').value = '';
+  fetchAnalyticsReport();
+}
+
+function renderAnalytics(data) {
+  const report = data || App.analyticsData;
+  if (!report || !report.summary) return;
+  const sum = report.summary;
+  const categories = report.category_distribution || [];
+  const scope = report.filters ? report.filters.session_id : App.currentSession;
 
   if ($('analyticsSessionBadge')) {
-    $('analyticsSessionBadge').textContent = `Session: ${App.currentSession}`;
+    $('analyticsSessionBadge').textContent = `Scope: ${scope}`;
   }
+  if ($('anTotalSessions')) $('anTotalSessions').textContent = `${sum.total_sessions} / ${sum.completed_sessions}`;
+  if ($('anAvgDuration')) $('anAvgDuration').textContent = `Avg Duration: ${sum.avg_duration_minutes}m`;
+  if ($('anTotalCandidates')) $('anTotalCandidates').textContent = sum.total_candidates;
+  if ($('anTotalEvents')) $('anTotalEvents').textContent = sum.total_events;
 
-  // 1. Category Frequency Distribution
+  const rd = report.risk_distribution || { high: 0, medium: 0, low: 0 };
+  if ($('analyticsHighRiskDesc')) $('analyticsHighRiskDesc').textContent = `${rd.high} High Risk (>=40) • ${rd.medium} Medium`;
+  if ($('analyticsEvidenceRetention')) $('analyticsEvidenceRetention').textContent = `${sum.evidence_retention_pct}%`;
+  if ($('analyticsEvidenceDesc')) $('analyticsEvidenceDesc').textContent = `${sum.with_evidence} of ${sum.total_events} events have JPG evidence`;
+
+  const revPct = sum.total_events > 0 ? Math.round((sum.reviewed_count / sum.total_events) * 100) : 0;
+  if ($('analyticsReviewCoverage')) $('analyticsReviewCoverage').textContent = `${revPct}%`;
+  if ($('analyticsReviewDesc')) $('analyticsReviewDesc').textContent = `${sum.reviewed_count} reviewed • ${sum.pending_count} pending`;
+
+  // 1. Category Distribution
+  const container = $('categoryBreakdownContainer');
   if (container) {
     if (categories.length === 0) {
-      container.innerHTML = `<div style="color: var(--text-dim); padding: 12px 0;">No category records available for session "${escapeHtml(App.currentSession)}".</div>`;
+      container.innerHTML = `<div style="color: var(--text-dim); padding: 12px 0;">No category records matching filters.</div>`;
     } else {
-      const total = categories.reduce((sum, c) => sum + c.count, 0) || 1;
+      const total = categories.reduce((s, c) => s + c.count, 0) || 1;
       container.innerHTML = categories.map(cat => {
         const pct = Math.round((cat.count / total) * 100);
         return `
-          <div style="margin-bottom: 14px;">
-            <div style="display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px;">
+          <div style="margin-bottom: 12px;">
+            <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px;">
               <span>${escapeHtml(cat.type)}</span>
               <span style="font-weight: 700; color: var(--accent-cyan);">${cat.count} (${pct}%)</span>
             </div>
-            <div class="risk-meter" style="height: 8px;">
-              <div class="risk-fill" style="width: ${pct}%;"></div>
-            </div>
+            <div class="risk-meter" style="height: 8px;"><div class="risk-fill" style="width: ${pct}%;"></div></div>
           </div>
         `;
       }).join('');
     }
   }
 
-  // 2. Risk Score Distribution
+  // 2. Risk Distribution
   const riskBox = $('riskDistributionContainer');
   if (riskBox) {
-    const rd = stats.risk_distribution || { high: 0, medium: 0, low: 0 };
     const totalR = (rd.high + rd.medium + rd.low) || 0;
     if (totalR === 0) {
-      riskBox.innerHTML = `<div style="color: var(--text-dim); padding: 12px 0;">No risk score data for "${escapeHtml(App.currentSession)}".</div>`;
+      riskBox.innerHTML = `<div style="color: var(--text-dim); padding: 12px 0;">No risk score data matching filters.</div>`;
     } else {
       const tiers = [
         { label: 'High Risk (Score >= 40)', count: rd.high, color: 'var(--danger)' },
@@ -805,47 +1011,48 @@ function renderAnalytics() {
       riskBox.innerHTML = tiers.map(t => {
         const pct = Math.round((t.count / totalR) * 100);
         return `
-          <div style="margin-bottom: 14px;">
-            <div style="display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 4px;">
+          <div style="margin-bottom: 12px;">
+            <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px;">
               <span>${t.label}</span>
               <span style="font-weight: 700; color: ${t.color};">${t.count} (${pct}%)</span>
             </div>
-            <div class="risk-meter" style="height: 8px;">
-              <div class="risk-fill" style="width: ${pct}%; background: ${t.color};"></div>
-            </div>
+            <div class="risk-meter" style="height: 8px;"><div class="risk-fill" style="width: ${pct}%; background: ${t.color};"></div></div>
           </div>
         `;
       }).join('');
     }
   }
 
-  // 3. Automated Integrity Insights from real SQLite aggregates
-  const totalEvents = stats.total_review_events ?? 0;
-  const highPriority = stats.high_priority_events ?? 0;
-  const highRiskPct = totalEvents > 0 ? Math.round((highPriority / totalEvents) * 100) : 0;
-
-  const evStats = stats.evidence_stats || {};
-  const evidenceCount = evStats.with_evidence ?? App.violations.filter(v => v.evidence_path || v.evidence_url).length;
-  const evidencePct = evStats.retention_pct ?? (totalEvents > 0 ? Math.round((evidenceCount / totalEvents) * 100) : 100);
-
-  const reviewedCount = stats.reviewed_count ?? App.violations.filter(v => v.status === 'REVIEWED').length;
-  const reviewedPct = totalEvents > 0 ? Math.round((reviewedCount / totalEvents) * 100) : 0;
-
-  if ($('analyticsHighRiskRatio')) $('analyticsHighRiskRatio').textContent = `${highRiskPct}%`;
-  if ($('analyticsHighRiskDesc')) $('analyticsHighRiskDesc').textContent = `${highPriority} of ${totalEvents} signals flagged as high priority (score >= 50 or review required).`;
-  if ($('analyticsEvidenceRetention')) $('analyticsEvidenceRetention').textContent = `${evidencePct}% Retained`;
-  if ($('analyticsEvidenceDesc')) $('analyticsEvidenceDesc').textContent = `${evidenceCount} of ${totalEvents} flagged candidate frames have JPG evidence saved.`;
-  if ($('analyticsReviewCoverage')) $('analyticsReviewCoverage').textContent = `${reviewedPct}%`;
-  if ($('analyticsReviewDesc')) $('analyticsReviewDesc').textContent = `${reviewedCount} of ${totalEvents} events verified by proctor.`;
+  // 3. Daily Activity Trends
+  const dailyBox = $('analyticsDailyTrendContainer');
+  if (dailyBox) {
+    const days = report.daily_trends || [];
+    if (days.length === 0) {
+      dailyBox.innerHTML = `<div style="color: var(--text-dim); padding: 12px 0;">No daily activity recorded.</div>`;
+    } else {
+      const maxD = Math.max(...days.map(d => d.count), 1);
+      dailyBox.innerHTML = days.map(d => {
+        const pct = Math.round((d.count / maxD) * 100);
+        return `
+          <div style="margin-bottom: 10px;">
+            <div style="display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px;">
+              <span>${escapeHtml(d.day)}</span>
+              <strong style="color:var(--accent-cyan);">${d.count} events</strong>
+            </div>
+            <div class="risk-meter" style="height: 6px;"><div class="risk-fill" style="width: ${pct}%; background: var(--accent-cyan);"></div></div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
 
   // 4. Event Timeline
   const timelineBox = $('analyticsTimelineContainer');
   if (timelineBox) {
-    const recent = stats.recent_events || [];
-    if (recent.length === 0) {
-      timelineBox.innerHTML = `<div style="color: var(--text-dim);">No recent events in "${escapeHtml(App.currentSession)}".</div>`;
-    } else {
-      timelineBox.innerHTML = recent.map(ev => `
+    const recent = report.timeline || [];
+    timelineBox.innerHTML = recent.length === 0
+      ? `<div style="color: var(--text-dim);">No events matching current filters.</div>`
+      : recent.map(ev => `
         <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-subtle); font-size:12px;">
           <div>
             <strong style="color:var(--accent-cyan);">#${ev.id}</strong>
@@ -858,28 +1065,40 @@ function renderAnalytics() {
           </div>
         </div>
       `).join('');
-    }
   }
 
-  // 5. Session Comparison
+  // 5. Session-Wise Stats
   const compBox = $('analyticsSessionComparisonContainer');
   if (compBox) {
-    const sessions = App.sessions || [];
-    if (sessions.length === 0) {
-      compBox.innerHTML = `<div style="color: var(--text-dim);">No sessions available to compare.</div>`;
-    } else {
-      compBox.innerHTML = sessions.map(s => `
+    const sessStats = report.session_stats || [];
+    compBox.innerHTML = sessStats.length === 0
+      ? `<div style="color: var(--text-dim);">No session stats matching filters.</div>`
+      : sessStats.map(s => `
         <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-subtle); font-size:12px;">
           <div>
             <strong style="color:#fff;">${escapeHtml(s.session_id)}</strong>
-            <div style="color:var(--text-dim); font-size:11px;">Last: ${formatDate(s.last_activity)}</div>
+            <div style="color:var(--text-dim); font-size:11px;">Subjects: ${s.candidates} &bull; Max Risk: ${s.max_score}</div>
           </div>
-          <div style="text-align:right;">
-            <span class="status-pill ${s.is_active ? 'online' : ''}" style="font-size:11px;">${s.violation_count} events</span>
-          </div>
+          <span class="status-pill online" style="font-size:11px;">${s.count} events</span>
         </div>
       `).join('');
-    }
+  }
+
+  // 6. Candidate/Subject Breakdown
+  const candBox = $('analyticsCandidateStatsContainer');
+  if (candBox) {
+    const cands = report.candidate_stats || [];
+    candBox.innerHTML = cands.length === 0
+      ? `<div style="color: var(--text-dim);">No subject stats matching filters.</div>`
+      : cands.map(c => `
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-subtle); font-size:12px;">
+          <div>
+            <strong style="color:#fff;">${escapeHtml(c.user_id)}</strong>
+            <div style="color:var(--text-dim); font-size:11px;">Reviewed: ${c.reviewed}/${c.events} &bull; Max Risk: ${c.max_score}</div>
+          </div>
+          <span class="status-pill" style="font-size:11px;">${c.events} events</span>
+        </div>
+      `).join('');
   }
 }
 
@@ -999,11 +1218,35 @@ function updateSystemHealthWidgets(health, state) {
     }
   }
 
+  if ($('shDiskStorage')) {
+    $('shDiskStorage').textContent = sys.disk_free_gb != null ? `${sys.disk_free_gb} GB Free` : 'N/A';
+  }
+  if ($('shDiskDetail')) {
+    $('shDiskDetail').textContent = sys.disk_total_gb != null ? `${sys.disk_used_percent}% used of ${sys.disk_total_gb} GB total` : 'Disk telemetry';
+  }
+
   if ($('shServerTimestamp')) {
     $('shServerTimestamp').textContent = formatTime(cam.last_heartbeat || health.timestamp);
   }
   if ($('shBleDevices') && App.stats) {
     $('shBleDevices').textContent = `${App.stats.ble_devices_count ?? 0} Detected`;
+  }
+
+  // Diagnostics & Troubleshooting box
+  const diagBox = $('healthDiagnosticBox');
+  if (diagBox) {
+    const issues = [];
+    if (!db.connected) issues.push('SQLite database connection failed. Check exam_guardian.db permissions.');
+    if (!ev.accessible) issues.push('Evidence directory is inaccessible or not writable.');
+    if (cam.last_error) issues.push(`Camera service error: ${cam.last_error}`);
+    if (cam.is_black_screen) issues.push('Webcam sensor is delivering black frames (check privacy shutter or press C to switch camera).');
+    if (cam.running && !cam.camera_active) issues.push('Camera process is running; waiting for webcam hardware initialization.');
+    if (issues.length > 0) {
+      diagBox.style.display = 'block';
+      diagBox.innerHTML = `<strong>Diagnostics &amp; Troubleshooting:</strong><ul style="margin:6px 0 0 18px;">${issues.map(i => `<li>${escapeHtml(i)}</li>`).join('')}</ul>`;
+    } else {
+      diagBox.style.display = 'none';
+    }
   }
 }
 

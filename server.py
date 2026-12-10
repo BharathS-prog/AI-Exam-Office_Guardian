@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import json
 import atexit
 import signal
 import base64
@@ -217,6 +218,61 @@ camera_manager = CameraManager()
 atexit.register(camera_manager.stop)
 
 # ---------------------------------------------------------------------------
+# Centralized Session-Type Configuration (Phase 6)
+# ---------------------------------------------------------------------------
+SESSION_TYPE_CONFIGS = {
+    "EXAM": {
+        "session_type": "EXAM",
+        "label": "Exam Session",
+        "subject_label": "Candidate",
+        "reviewer_label": "Proctor",
+        "description": "Strict academic proctoring: monitors smartphones, books/notes, head turns, hand-to-ear gestures, and unauthorized persons.",
+        "rules": {
+            "detect_phone": True,
+            "detect_book_notes": True,
+            "detect_head_turn": True,
+            "detect_hand_to_ear": True,
+            "detect_multi_person": True,
+            "detect_ble": True
+        },
+        "thresholds": {
+            "phone_conf": 0.60,
+            "phone_hits_required": 4,
+            "head_turn_seconds": 3.0
+        }
+    },
+    "OFFICE": {
+        "session_type": "OFFICE",
+        "label": "Office Session",
+        "subject_label": "Employee",
+        "reviewer_label": "Supervisor",
+        "description": "Workplace compliance monitoring: tracks presence and unauthorized mobile device usage while permitting notebooks and normal collaboration.",
+        "rules": {
+            "detect_phone": True,
+            "detect_book_notes": False,
+            "detect_head_turn": False,
+            "detect_hand_to_ear": False,
+            "detect_multi_person": False,
+            "detect_ble": True
+        },
+        "thresholds": {
+            "phone_conf": 0.65,
+            "phone_hits_required": 5,
+            "head_turn_seconds": 5.0
+        }
+    }
+}
+
+
+def normalize_session_type(val):
+    st = str(val or "EXAM").strip().upper()
+    return st if st in SESSION_TYPE_CONFIGS else "EXAM"
+
+
+def get_session_config(session_type):
+    return SESSION_TYPE_CONFIGS[normalize_session_type(session_type)]
+
+# ---------------------------------------------------------------------------
 # Database Utilities & Migration
 # ---------------------------------------------------------------------------
 def get_db():
@@ -291,6 +347,50 @@ def init_db():
                 last_seen TEXT NOT NULL
             )
         """)
+
+        # 5. Sessions metadata & configuration table (Phase 3 & 6)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT UNIQUE NOT NULL,
+                session_name TEXT,
+                session_type TEXT DEFAULT 'EXAM',
+                duration_minutes INTEGER DEFAULT 60,
+                status TEXT DEFAULT 'ACTIVE',
+                rules_json TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                ended_at TEXT
+            )
+        """)
+
+        # Safe indexes for query performance (Phase 9)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_violations_session ON violations(session_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_violations_timestamp ON violations(timestamp)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_violations_status ON violations(status)")
+
+        # Backfill existing historical violation sessions without altering existing records
+        cur.execute("""
+            SELECT session_id, MIN(timestamp) as first_ts, MAX(timestamp) as last_ts
+            FROM violations
+            WHERE session_id IS NOT NULL AND session_id != ''
+            GROUP BY session_id
+        """)
+        for row in cur.fetchall():
+            sid = row["session_id"]
+            default_rules = json.dumps(SESSION_TYPE_CONFIGS["EXAM"]["rules"])
+            cur.execute("""
+                INSERT OR IGNORE INTO sessions
+                (session_id, session_name, session_type, duration_minutes, status, rules_json, created_at, started_at)
+                VALUES (?, ?, 'EXAM', 60, 'COMPLETED', ?, ?, ?)
+            """, (sid, f"Session {sid}", default_rules, row["first_ts"] or datetime.now().isoformat(timespec="seconds"), row["first_ts"]))
+
+        # Ensure DEMO_SESSION always exists as a valid session row
+        cur.execute("""
+            INSERT OR IGNORE INTO sessions
+            (session_id, session_name, session_type, duration_minutes, status, rules_json, created_at, started_at)
+            VALUES ('DEMO_SESSION', 'Default Demo Exam Session', 'EXAM', 60, 'ACTIVE', ?, ?, ?)
+        """, (json.dumps(SESSION_TYPE_CONFIGS["EXAM"]["rules"]), datetime.now().isoformat(timespec="seconds"), datetime.now().isoformat(timespec="seconds")))
         
         # Seed test user if empty
         cur.execute("SELECT COUNT(*) FROM users")
@@ -334,10 +434,6 @@ def login_page():
 def session_page():
     return render_template("session.html")
 
-@app.get("/exam")
-def exam_page():
-    return render_template("exam.html")
-
 # ---------------------------------------------------------------------------
 # Health & Status API
 # ---------------------------------------------------------------------------
@@ -368,16 +464,23 @@ def health():
     except Exception:
         pass
 
-    # System CPU & RAM telemetry
+    # System CPU, RAM, and Disk telemetry
     cpu_pct = None
     ram_pct = None
     ram_used_mb = None
+    disk_free_gb = None
+    disk_total_gb = None
+    disk_used_pct = None
     if psutil is not None:
         try:
             cpu_pct = round(psutil.cpu_percent(interval=None), 1)
             vm = psutil.virtual_memory()
             ram_pct = round(vm.percent, 1)
             ram_used_mb = round(vm.used / (1024.0 * 1024.0), 0)
+            du = psutil.disk_usage(str(BASE_DIR))
+            disk_free_gb = round(du.free / (1024.0 ** 3), 1)
+            disk_total_gb = round(du.total / (1024.0 ** 3), 1)
+            disk_used_pct = round(du.percent, 1)
         except Exception:
             pass
 
@@ -415,7 +518,10 @@ def health():
         "system": {
             "cpu_percent": cpu_pct,
             "ram_percent": ram_pct,
-            "ram_used_mb": ram_used_mb
+            "ram_used_mb": ram_used_mb,
+            "disk_free_gb": disk_free_gb,
+            "disk_total_gb": disk_total_gb,
+            "disk_used_percent": disk_used_pct
         },
         "camera": cam_status,
         "models": models_on_disk,
@@ -554,6 +660,11 @@ def add_violation():
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("""
+                INSERT OR IGNORE INTO sessions
+                (session_id, session_name, session_type, duration_minutes, status, rules_json, created_at, started_at)
+                VALUES (?, ?, 'EXAM', 60, 'ACTIVE', ?, ?, ?)
+            """, (session_id, f"Session {session_id}", json.dumps(SESSION_TYPE_CONFIGS["EXAM"]["rules"]), timestamp, timestamp))
+            cur.execute("""
                 INSERT INTO violations
                 (session_id, user_id, violation_type, score, status, timestamp, evidence_path)
                 VALUES (?, ?, ?, ?, 'PENDING', ?, ?)
@@ -645,46 +756,378 @@ def update_violation_status(violation_id):
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 # ---------------------------------------------------------------------------
-# Sessions & Summary Stats API
+# Sessions & Summary Stats API (Phase 3 & 6)
 # ---------------------------------------------------------------------------
+@app.get("/api/session_configs")
+def get_all_session_configs():
+    return jsonify({"ok": True, "configs": SESSION_TYPE_CONFIGS})
+
+
 @app.get("/api/sessions")
 def get_sessions():
     try:
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("""
-                SELECT 
-                    session_id, 
-                    COUNT(*) as violation_count, 
+                SELECT id, session_id, session_name, session_type, duration_minutes, status, rules_json, created_at, started_at, ended_at
+                FROM sessions
+                ORDER BY created_at DESC
+            """)
+            meta_rows = {row["session_id"]: dict(row) for row in cur.fetchall()}
+
+            cur.execute("""
+                SELECT
+                    session_id,
+                    COUNT(*) as violation_count,
+                    COUNT(DISTINCT user_id) as candidate_count,
                     MAX(timestamp) as last_activity,
                     MIN(timestamp) as first_activity
-                FROM violations 
-                GROUP BY session_id 
-                ORDER BY last_activity DESC
+                FROM violations
+                GROUP BY session_id
             """)
-            db_sessions = {row["session_id"]: dict(row) for row in cur.fetchall()}
+            viol_rows = {row["session_id"]: dict(row) for row in cur.fetchall()}
 
-        # Merge with in-memory live sessions
         merged = []
-        all_ids = set(db_sessions.keys()) | set(live_sessions.keys())
-        
+        all_ids = set(meta_rows.keys()) | set(viol_rows.keys()) | set(live_sessions.keys())
+
         for sid in sorted(all_ids):
-            is_active = sid in live_sessions
-            db_info = db_sessions.get(sid, {})
+            meta = meta_rows.get(sid, {})
+            v_info = viol_rows.get(sid, {})
             live_info = live_sessions.get(sid, {})
-            
+            is_live = bool(sid in live_sessions and live_info.get("camera_active"))
+
+            stype = normalize_session_type(meta.get("session_type", "EXAM"))
+            cfg = get_session_config(stype)
+            try:
+                rules = json.loads(meta["rules_json"]) if meta.get("rules_json") else cfg["rules"]
+            except Exception:
+                rules = cfg["rules"]
+
+            db_status = (meta.get("status") or ("ACTIVE" if is_live else "COMPLETED")).upper()
+            if is_live and db_status not in ("PAUSED", "COMPLETED"):
+                db_status = "ACTIVE"
+
             merged.append({
                 "session_id": sid,
-                "is_active": is_active,
-                "people_count": live_info.get("people_count", 0) if is_active else 0,
-                "violation_count": db_info.get("violation_count", 0),
-                "first_activity": db_info.get("first_activity"),
-                "last_activity": live_info.get("timestamp") or db_info.get("last_activity")
+                "session_name": meta.get("session_name") or f"Session {sid}",
+                "session_type": stype,
+                "session_type_label": cfg["label"],
+                "subject_label": cfg["subject_label"],
+                "duration_minutes": meta.get("duration_minutes") or 60,
+                "status": db_status,
+                "rules": rules,
+                "thresholds": cfg["thresholds"],
+                "is_active": is_live,
+                "people_count": live_info.get("people_count", 0) if is_live else 0,
+                "candidate_count": v_info.get("candidate_count", 0),
+                "violation_count": v_info.get("violation_count", 0),
+                "created_at": meta.get("created_at") or v_info.get("first_activity"),
+                "started_at": meta.get("started_at") or v_info.get("first_activity"),
+                "ended_at": meta.get("ended_at"),
+                "first_activity": v_info.get("first_activity") or meta.get("created_at"),
+                "last_activity": live_info.get("timestamp") or v_info.get("last_activity") or meta.get("created_at")
             })
 
+        # Sort active first, then most recent activity
+        merged.sort(key=lambda x: (x["status"] == "ACTIVE", x["last_activity"] or ""), reverse=True)
         return jsonify(merged)
     except Exception as exc:
         logger.exception("Failed to retrieve sessions: %s", exc)
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.post("/api/sessions")
+def create_session():
+    data = request.get_json(silent=True) or {}
+    raw_sid = str(data.get("session_id") or "").strip().upper()
+    session_name = str(data.get("session_name") or "").strip()
+    if not raw_sid:
+        base_slug = safe_name(session_name or "SESSION").upper()[:16]
+        raw_sid = f"{base_slug}_{datetime.now().strftime('%H%M%S')}"
+
+    if not session_name:
+        session_name = f"Session {raw_sid}"
+
+    stype = normalize_session_type(data.get("session_type", "EXAM"))
+    cfg = get_session_config(stype)
+    try:
+        duration = max(5, min(480, int(data.get("duration_minutes", 60))))
+    except (TypeError, ValueError):
+        duration = 60
+
+    rules = data.get("rules") if isinstance(data.get("rules"), dict) else cfg["rules"]
+    start_now = bool(data.get("start_now", False))
+    status = "ACTIVE" if start_now else "SCHEDULED"
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    started_at = now_iso if start_now else None
+
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM sessions WHERE session_id = ?", (raw_sid,))
+            if cur.fetchone():
+                return jsonify({"ok": False, "error": f"Session '{raw_sid}' already exists."}), 409
+
+            cur.execute("""
+                INSERT INTO sessions
+                (session_id, session_name, session_type, duration_minutes, status, rules_json, created_at, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (raw_sid, session_name, stype, duration, status, json.dumps(rules), now_iso, started_at))
+            conn.commit()
+
+        if start_now:
+            camera_manager.start(session_id=raw_sid)
+
+        return jsonify({
+            "ok": True,
+            "session_id": raw_sid,
+            "session_name": session_name,
+            "session_type": stype,
+            "duration_minutes": duration,
+            "status": status,
+            "rules": rules
+        }), 201
+    except Exception as exc:
+        logger.exception("Failed to create session: %s", exc)
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.get("/api/sessions/<session_id>")
+def get_session_detail(session_id):
+    sid = str(session_id).strip().upper()
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            meta = cur.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+            v_rows = cur.execute("""
+                SELECT id, user_id, violation_type, score, status, timestamp, evidence_path
+                FROM violations WHERE session_id = ? ORDER BY id DESC LIMIT 100
+            """, (sid,)).fetchall()
+            v_stats = cur.execute("""
+                SELECT COUNT(*) as total, COUNT(DISTINCT user_id) as candidates, MIN(timestamp) as first_ts, MAX(timestamp) as last_ts
+                FROM violations WHERE session_id = ?
+            """, (sid,)).fetchone()
+
+        if not meta and not v_rows and sid not in live_sessions:
+            return jsonify({"ok": False, "error": "Session not found"}), 404
+
+        meta_d = dict(meta) if meta else {}
+        stype = normalize_session_type(meta_d.get("session_type", "EXAM"))
+        cfg = get_session_config(stype)
+        try:
+            rules = json.loads(meta_d["rules_json"]) if meta_d.get("rules_json") else cfg["rules"]
+        except Exception:
+            rules = cfg["rules"]
+
+        events = []
+        for r in v_rows:
+            d = dict(r)
+            if d.get("evidence_path"):
+                d["evidence_path"] = str(d["evidence_path"]).replace("\\", "/")
+                d["evidence_url"] = f"/api/evidence/{Path(d['evidence_path']).name}"
+            else:
+                d["evidence_url"] = None
+            events.append(d)
+
+        return jsonify({
+            "ok": True,
+            "session_id": sid,
+            "session_name": meta_d.get("session_name") or f"Session {sid}",
+            "session_type": stype,
+            "config": cfg,
+            "rules": rules,
+            "duration_minutes": meta_d.get("duration_minutes") or 60,
+            "status": meta_d.get("status") or ("ACTIVE" if sid in live_sessions else "COMPLETED"),
+            "created_at": meta_d.get("created_at") or (v_stats["first_ts"] if v_stats else None),
+            "started_at": meta_d.get("started_at") or (v_stats["first_ts"] if v_stats else None),
+            "ended_at": meta_d.get("ended_at"),
+            "violation_count": v_stats["total"] if v_stats else 0,
+            "candidate_count": v_stats["candidates"] if v_stats else 0,
+            "events": events
+        })
+    except Exception as exc:
+        logger.exception("Failed to get session detail %s: %s", sid, exc)
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.patch("/api/sessions/<session_id>")
+def update_session_state(session_id):
+    sid = str(session_id).strip().upper()
+    data = request.get_json(silent=True) or {}
+    action = str(data.get("action") or "").strip().lower()
+    new_status = str(data.get("status") or "").strip().upper()
+    now_iso = datetime.now().isoformat(timespec="seconds")
+
+    if action == "start" or action == "resume":
+        new_status = "ACTIVE"
+    elif action == "pause":
+        new_status = "PAUSED"
+    elif action == "stop" or action == "complete":
+        new_status = "COMPLETED"
+
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            row = cur.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+            if not row:
+                # Auto-create if referencing an existing legacy/live session
+                stype = normalize_session_type(data.get("session_type", "EXAM"))
+                cfg = get_session_config(stype)
+                cur.execute("""
+                    INSERT INTO sessions (session_id, session_name, session_type, duration_minutes, status, rules_json, created_at)
+                    VALUES (?, ?, ?, 60, ?, ?, ?)
+                """, (sid, f"Session {sid}", stype, new_status or "ACTIVE", json.dumps(cfg["rules"]), now_iso))
+                row = cur.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+
+            updates = []
+            params = []
+            if new_status in ("SCHEDULED", "ACTIVE", "PAUSED", "COMPLETED"):
+                updates.append("status = ?")
+                params.append(new_status)
+                if new_status == "ACTIVE" and not row["started_at"]:
+                    updates.append("started_at = ?")
+                    params.append(now_iso)
+                if new_status == "COMPLETED":
+                    updates.append("ended_at = ?")
+                    params.append(now_iso)
+
+            if "session_type" in data:
+                stype = normalize_session_type(data["session_type"])
+                updates.append("session_type = ?")
+                params.append(stype)
+            if isinstance(data.get("rules"), dict):
+                updates.append("rules_json = ?")
+                params.append(json.dumps(data["rules"]))
+            if "duration_minutes" in data:
+                updates.append("duration_minutes = ?")
+                params.append(max(5, min(480, int(data["duration_minutes"]))))
+
+            if updates:
+                params.append(sid)
+                cur.execute(f"UPDATE sessions SET {', '.join(updates)} WHERE session_id = ?", params)
+                conn.commit()
+
+        # Sync camera manager on start/stop actions
+        if action == "start":
+            camera_manager.start(session_id=sid)
+        elif action in ("stop", "complete") and camera_manager.session_id == sid:
+            camera_manager.stop()
+
+        return jsonify({"ok": True, "session_id": sid, "status": new_status or row["status"]})
+    except Exception as exc:
+        logger.exception("Failed to update session %s: %s", sid, exc)
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.get("/api/analytics")
+def get_analytics():
+    session_id = request.args.get("session_id", "").strip().upper()
+    start_date = request.args.get("start_date", "").strip()
+    end_date = request.args.get("end_date", "").strip()
+    event_type = request.args.get("event_type", "").strip()
+
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            where_clauses = []
+            params = []
+            if session_id and session_id != "ALL":
+                where_clauses.append("session_id = ?")
+                params.append(session_id)
+            if start_date:
+                where_clauses.append("substr(timestamp, 1, 10) >= ?")
+                params.append(start_date[:10])
+            if end_date:
+                where_clauses.append("substr(timestamp, 1, 10) <= ?")
+                params.append(end_date[:10])
+            if event_type:
+                where_clauses.append("violation_type LIKE ?")
+                params.append(f"%{event_type}%")
+
+            where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+            # Session aggregates
+            total_sessions = cur.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+            completed_sessions = cur.execute("SELECT COUNT(*) FROM sessions WHERE status = 'COMPLETED'").fetchone()[0]
+            avg_duration = cur.execute("SELECT COALESCE(AVG(duration_minutes), 60) FROM sessions").fetchone()[0]
+
+            # Filtered event aggregates
+            total_events = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql}", params).fetchone()[0]
+            total_candidates = cur.execute(f"SELECT COUNT(DISTINCT user_id) FROM violations {where_sql}", params).fetchone()[0]
+
+            # Categories
+            cat_rows = cur.execute(
+                f"SELECT violation_type as type, COUNT(*) as count FROM violations {where_sql} GROUP BY violation_type ORDER BY count DESC",
+                params
+            ).fetchall()
+
+            # Risk distribution
+            and_or = "AND" if where_sql else "WHERE"
+            risk_high = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} score >= 40", params).fetchone()[0]
+            risk_medium = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} score >= 20 AND score < 40", params).fetchone()[0]
+            risk_low = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} score < 20", params).fetchone()[0]
+
+            # Review status counts
+            reviewed_cnt = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} status = 'REVIEWED'", params).fetchone()[0]
+            pending_cnt = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} status = 'PENDING'", params).fetchone()[0]
+            dismissed_cnt = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} status = 'DISMISSED'", params).fetchone()[0]
+
+            # Evidence count
+            with_ev = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} evidence_path IS NOT NULL AND evidence_path != ''", params).fetchone()[0]
+
+            # Daily activity trend
+            daily_rows = cur.execute(
+                f"SELECT substr(timestamp, 1, 10) as day, COUNT(*) as count FROM violations {where_sql} GROUP BY day ORDER BY day DESC LIMIT 14",
+                params
+            ).fetchall()
+
+            # Session-wise breakdown
+            sess_rows = cur.execute(
+                f"SELECT session_id, COUNT(*) as count, COUNT(DISTINCT user_id) as candidates, MAX(score) as max_score FROM violations {where_sql} GROUP BY session_id ORDER BY count DESC",
+                params
+            ).fetchall()
+
+            # Candidate-wise breakdown
+            cand_rows = cur.execute(
+                f"SELECT user_id, COUNT(*) as events, SUM(CASE WHEN status='REVIEWED' THEN 1 ELSE 0 END) as reviewed, MAX(score) as max_score FROM violations {where_sql} GROUP BY user_id ORDER BY events DESC LIMIT 15",
+                params
+            ).fetchall()
+
+            # Filtered timeline
+            timeline_rows = cur.execute(
+                f"SELECT id, session_id, user_id, violation_type, score, status, timestamp FROM violations {where_sql} ORDER BY id DESC LIMIT 20",
+                params
+            ).fetchall()
+
+        return jsonify({
+            "ok": True,
+            "filters": {
+                "session_id": session_id or "ALL",
+                "start_date": start_date,
+                "end_date": end_date,
+                "event_type": event_type
+            },
+            "summary": {
+                "total_sessions": total_sessions,
+                "completed_sessions": completed_sessions,
+                "avg_duration_minutes": round(avg_duration, 1),
+                "total_candidates": total_candidates,
+                "total_events": total_events,
+                "reviewed_count": reviewed_cnt,
+                "pending_count": pending_cnt,
+                "dismissed_count": dismissed_cnt,
+                "with_evidence": with_ev,
+                "evidence_retention_pct": round((with_ev / total_events) * 100.0, 1) if total_events > 0 else 100.0
+            },
+            "category_distribution": [dict(r) for r in cat_rows],
+            "risk_distribution": {"high": risk_high, "medium": risk_medium, "low": risk_low},
+            "daily_trends": [dict(r) for r in reversed(daily_rows)],
+            "session_stats": [dict(r) for r in sess_rows],
+            "candidate_stats": [dict(r) for r in cand_rows],
+            "timeline": [dict(r) for r in timeline_rows]
+        })
+    except Exception as exc:
+        logger.exception("Failed to build analytics: %s", exc)
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 @app.get("/api/stats")
@@ -951,30 +1394,8 @@ def login_api():
         return jsonify({"success": False, "message": str(exc)}), 500
 
 # ---------------------------------------------------------------------------
-# Exam Session & Reporting Endpoints
+# Reporting Endpoints
 # ---------------------------------------------------------------------------
-@app.post("/api/submit_exam")
-def submit_exam():
-    data = request.get_json(silent=True) or {}
-    student_id = str(data.get("student_id") or "").strip()
-    session_id = str(data.get("session_id") or "EXAM_SESSION").strip().upper()
-    answers = data.get("answers", {})
-
-    if not student_id:
-        return jsonify({"success": False, "message": "student_id is required"}), 400
-
-    import json
-    try:
-        with get_db() as conn:
-            conn.execute(
-                "INSERT INTO exam_submissions (session_id, student_id, answers_json, submitted_at) VALUES (?, ?, ?, ?)",
-                (session_id, student_id, json.dumps(answers), datetime.now().isoformat(timespec="seconds"))
-            )
-            conn.commit()
-        return jsonify({"success": True, "message": "Exam submitted successfully."})
-    except Exception as exc:
-        return jsonify({"success": False, "message": str(exc)}), 500
-
 @app.get("/api/report/<session_id>")
 def get_session_report(session_id):
     sid = str(session_id).strip().upper()

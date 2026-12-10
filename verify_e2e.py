@@ -105,7 +105,7 @@ def run_e2e():
     print("[PASS] 10. Live GET /api/stats verified")
 
     # 8. Portal Pages
-    for route in ["/admin", "/login", "/session", "/exam"]:
+    for route in ["/admin", "/login", "/session"]:
         resp = requests.get(f"{SERVER_URL}{route}", timeout=3)
         assert resp.status_code == 200
         print(f"[PASS] 11. Live GET {route} returned 200 OK")

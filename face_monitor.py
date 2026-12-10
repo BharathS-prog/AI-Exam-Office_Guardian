@@ -417,6 +417,24 @@ class GuardianMonitor:
             "pose": {"name": os.path.basename(self.pose_model_path), "loaded": False},
             "classifier": {"name": os.path.basename(self.classifier_model_path), "loaded": False}
         }
+        self.session_config = {
+            "session_type": "EXAM",
+            "status": "ACTIVE",
+            "rules": {
+                "detect_phone": True,
+                "detect_book_notes": True,
+                "detect_head_turn": True,
+                "detect_hand_to_ear": True,
+                "detect_multi_person": True,
+                "detect_ble": True
+            },
+            "thresholds": {
+                "phone_conf": 0.60,
+                "phone_hits_required": PHONE_HITS_REQUIRED,
+                "head_turn_seconds": 3.0
+            }
+        }
+        self.last_config_sync = 0.0
 
         # Network Queue
         self.network_queue = queue.Queue(maxsize=30)
@@ -500,6 +518,28 @@ class GuardianMonitor:
             "people": current_people
         }
         self.enqueue_network("/api/state", payload)
+
+    def sync_session_config(self):
+        """Fetches active session rules & thresholds from backend (Phase 6)."""
+        try:
+            resp = requests.get(
+                f"{self.server_url}/api/sessions/{self.session_id}",
+                timeout=1.2
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("ok"):
+                    cfg = data.get("config") or {}
+                    rules = data.get("rules") or cfg.get("rules") or self.session_config["rules"]
+                    thresholds = cfg.get("thresholds") or self.session_config["thresholds"]
+                    self.session_config = {
+                        "session_type": data.get("session_type", "EXAM"),
+                        "status": data.get("status", "ACTIVE"),
+                        "rules": rules,
+                        "thresholds": thresholds
+                    }
+        except Exception:
+            pass
 
     def save_debug_snapshot(self, frame, prefix="debug"):
         """Saves a timestamped debug frame to evidence/debug_snapshots/."""
@@ -644,6 +684,17 @@ class GuardianMonitor:
             now = time.monotonic()
             frame_h, frame_w = frame.shape[:2]
 
+            if now - self.last_config_sync >= 8.0:
+                self.sync_session_config()
+                self.last_config_sync = now
+
+            rules = self.session_config.get("rules", {})
+            thresholds = self.session_config.get("thresholds", {})
+            session_paused = (self.session_config.get("status") == "PAUSED")
+            hits_required = int(thresholds.get("phone_hits_required", PHONE_HITS_REQUIRED))
+            head_turn_limit = float(thresholds.get("head_turn_seconds", 3.0))
+            cls_conf_limit = float(thresholds.get("phone_conf", 0.60))
+
             try:
                 # -----------------------------------------------------------
                 # 1. Person Skeletons & Action Recognition (YOLO-Pose)
@@ -777,12 +828,13 @@ class GuardianMonitor:
                                     "is_violation": False
                                 })
                             elif pred_class == "book_notes":
+                                allow_books = not rules.get("detect_book_notes", True)
                                 annotated_objects.append({
                                     "box": box,
-                                    "label": "NOTES / BOOK (REVIEW)",
-                                    "color": (0, 180, 255),
+                                    "label": "NOTEBOOK / DOC (OK)" if allow_books else "NOTES / BOOK (REVIEW)",
+                                    "color": (0, 255, 128) if allow_books else (0, 180, 255),
                                     "is_phone": False,
-                                    "is_violation": True
+                                    "is_violation": not allow_books
                                 })
                             elif pred_class == "mouse_peripheral":
                                 annotated_objects.append({
@@ -802,8 +854,10 @@ class GuardianMonitor:
                                 })
                             continue
 
-                        # Candidate Phone Verified by Classifier (require >= 0.60 when classifier is active)
-                        required_cls_conf = 0.60 if classifier_model is not None else self.conf_threshold
+                        # Candidate Phone Verified by Classifier
+                        if not rules.get("detect_phone", True):
+                            continue
+                        required_cls_conf = cls_conf_limit if classifier_model is not None else self.conf_threshold
                         if pred_class == "cell_phone" and pred_conf >= required_cls_conf:
                             annotated_objects.append({
                                 "box": box,
@@ -880,13 +934,13 @@ class GuardianMonitor:
                         review_state = "MONITORING_NORMAL"
                     elif hits < 2:
                         review_state = "CANDIDATE_DETECTED"
-                    elif hits < PHONE_HITS_REQUIRED:
+                    elif hits < hits_required:
                         review_state = "DETECTION_UNDER_REVIEW"
                     else:
                         review_state = "POTENTIAL_PHONE_DETECTED"
 
                     # Stage B & E: Temporal Confirmation & Cooldown Event Trigger
-                    if hits >= PHONE_HITS_REQUIRED and not state["phone_active"]:
+                    if not session_paused and hits >= hits_required and not state["phone_active"]:
                         state["phone_active"] = True
                         review_state = "REVIEW_REQUIRED"
                         if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
@@ -905,8 +959,8 @@ class GuardianMonitor:
 
                     state["review_state"] = review_state
 
-                    # Head turned / Looking away tracking
-                    if gaze in ("LOOKING_LEFT", "LOOKING_RIGHT"):
+                    # Head turned / Looking away tracking (Session-Rule Aware)
+                    if rules.get("detect_head_turn", True) and gaze in ("LOOKING_LEFT", "LOOKING_RIGHT"):
                         if state["away_start_time"] is None:
                             state["away_start_time"] = now
                         state["away_duration"] = now - state["away_start_time"]
@@ -914,7 +968,7 @@ class GuardianMonitor:
                         state["away_start_time"] = None
                         state["away_duration"] = 0.0
 
-                    if state["away_duration"] >= 3.0:
+                    if not session_paused and rules.get("detect_head_turn", True) and state["away_duration"] >= head_turn_limit:
                         if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
                             state["score"] = min(100.0, state["score"] + 20.0)
                             state["last_event_time"] = now
@@ -922,22 +976,25 @@ class GuardianMonitor:
                             logger.info("Triggered head turn event for %s (away: %.1fs)", user_id, state["away_duration"])
 
                     # Determine descriptive action status and visual color
-                    if state["phone_active"] or hits >= PHONE_HITS_REQUIRED:
+                    if session_paused:
+                        status = "SESSION PAUSED"
+                        color = (180, 180, 180)
+                    elif state["phone_active"] or hits >= hits_required:
                         status = f"POTENTIAL PHONE ({primary_assoc}) - REVIEW"
                         color = (0, 0, 255)
                     elif hits >= 2:
-                        status = f"OBJECT UNDER REVIEW ({hits}/{PHONE_HITS_REQUIRED})"
+                        status = f"OBJECT UNDER REVIEW ({hits}/{hits_required})"
                         color = (0, 140, 255)
                     elif hits >= 1:
                         status = "CANDIDATE DETECTED"
                         color = (0, 220, 255)
-                    elif "HAND_TO_EAR" in actions:
+                    elif rules.get("detect_hand_to_ear", True) and "HAND_TO_EAR" in actions:
                         status = "SUSPICIOUS: HAND TO EAR (PHONE CALL)"
                         color = (0, 100, 255)
-                    elif state["away_duration"] >= 3.0:
-                        status = f"SUSPICIOUS: {gaze} (>3s)"
+                    elif rules.get("detect_head_turn", True) and state["away_duration"] >= head_turn_limit:
+                        status = f"SUSPICIOUS: {gaze} (>{head_turn_limit:.0f}s)"
                         color = (0, 140, 255)
-                    elif state["away_duration"] >= 1.0:
+                    elif rules.get("detect_head_turn", True) and state["away_duration"] >= 1.0:
                         status = f"LOOKING AWAY ({gaze})"
                         color = (0, 200, 255)
                     elif gaze == "LOOKING_DOWN":
@@ -953,8 +1010,8 @@ class GuardianMonitor:
                         status = "ATTENTIVE (FACING SCREEN)"
                         color = (180, 180, 180)
 
-                    # Multi-person alert
-                    if num_candidates > 1 and idx > 0:
+                    # Multi-person alert (only in EXAM or when detect_multi_person is enabled)
+                    if num_candidates > 1 and idx > 0 and rules.get("detect_multi_person", True):
                         status = "UNAUTHORIZED PERSON IN VIEW"
                         color = (0, 0, 255)
 
