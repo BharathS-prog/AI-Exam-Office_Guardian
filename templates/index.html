@@ -215,18 +215,20 @@
               </div>
             </div>
             <div class="panel-body">
-              <div class="video-container">
-                <div class="video-placeholder">
+              <div class="video-container" id="overviewVideoWrap" style="position:relative;">
+                <video id="overviewCameraVideo" autoplay playsinline muted style="display:none; width:100%; height:100%; object-fit:contain; background:#000;"></video>
+                <canvas id="overviewOverlayCanvas" style="display:none; position:absolute; inset:0; width:100%; height:100%; pointer-events:none; object-fit:contain;"></canvas>
+                <div class="video-placeholder" id="overviewVideoPlaceholder">
                   <div class="radar-sweep">
                     <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="10"/></svg>
                   </div>
-                  <h3 style="font-size:16px; margin-bottom:6px; color:var(--text-main);">AI Monitoring Telemetry Connected</h3>
-                  <p style="font-size:13px; max-width:440px; margin:0 auto 16px; color:var(--text-muted);">
-                    The YOLOv8 inference pipeline communicates bounding boxes, person tracking identifiers, and object detections through background network streaming.
+                  <h3 style="font-size:16px; margin-bottom:6px; color:var(--text-main);">Browser Camera Ready</h3>
+                  <p style="font-size:13px; max-width:440px; margin:0 auto 14px; color:var(--text-muted);" id="cameraPermissionMsg">
+                    Click <strong>Start Monitoring</strong> to grant camera permission and stream live video directly to the AI backend.
                   </p>
-                  <div style="font-size:12px; background:rgba(255,255,255,0.04); padding:8px 16px; border-radius:var(--radius-sm); display:inline-block; border:1px solid var(--border-subtle);">
-                    Run <code>python face_monitor.py --session DEMO_SESSION</code> to stream camera telemetry.
-                  </div>
+                  <button class="btn btn-primary btn-sm" onclick="startCameraMonitoring()">
+                    Start Monitoring
+                  </button>
                 </div>
               </div>
             </div>
@@ -322,19 +324,27 @@
               </div>
             </div>
 
-            <div class="video-container" style="min-height:360px;">
-              <div class="video-placeholder">
+            <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px;">
+              <label for="cameraDeviceSelect" style="font-size:12px; color:var(--text-muted);">Camera Source:</label>
+              <select id="cameraDeviceSelect" class="session-select" style="background:var(--bg-card); border:1px solid var(--border-subtle); padding:6px 10px; border-radius:var(--radius-sm);" onchange="switchBrowserCamera(this.value)">
+                <option value="">Default Camera (Auto)</option>
+                <option value="facing:user">Front Camera (User)</option>
+                <option value="facing:environment">Rear Camera (Environment)</option>
+              </select>
+              <button class="btn btn-primary btn-sm" onclick="startCameraMonitoring()">Start Monitoring</button>
+              <button class="btn btn-secondary btn-sm" onclick="stopCameraMonitoring()">Stop</button>
+              <span id="liveSessionTypeBadge" class="status-pill online" style="margin-left:auto;">EXAM SESSION</span>
+            </div>
+
+            <div class="video-container" id="liveVideoWrap" style="min-height:360px; position:relative;">
+              <video id="liveCameraVideo" autoplay playsinline muted style="display:none; width:100%; height:100%; object-fit:contain; background:#000;"></video>
+              <canvas id="liveOverlayCanvas" style="display:none; position:absolute; inset:0; width:100%; height:100%; pointer-events:none; object-fit:contain;"></canvas>
+              <div class="video-placeholder" id="liveVideoPlaceholder">
                 <div class="radar-sweep"></div>
-                <h3 style="font-size:18px; margin-bottom:8px; color:var(--text-main);">Live Stream Telemetry Channel</h3>
+                <h3 style="font-size:18px; margin-bottom:8px; color:var(--text-main);">Live Browser Stream Channel</h3>
                 <p style="font-size:13px; max-width:500px; margin:0 auto 18px; color:var(--text-muted);">
-                  The camera feed runs inside OpenCV with real-time on-screen HUD overlays. State changes and violation snapshots are dispatched to the server asynchronously.
+                  Select your camera above and click <strong>Start Monitoring</strong> to grant browser camera access and begin real-time YOLOv8 inference.
                 </p>
-                <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; align-items:center;">
-                  <button class="btn btn-primary" onclick="startCameraMonitoring()">
-                    Start / Sync Camera Service
-                  </button>
-                  <span id="liveSessionTypeBadge" class="status-pill online">EXAM SESSION</span>
-                </div>
               </div>
             </div>
           </div>

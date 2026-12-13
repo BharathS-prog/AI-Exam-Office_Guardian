@@ -3,7 +3,11 @@ flask-socketio
 flask-cors
 sqlalchemy
 ultralytics
-opencv-python
+opencv-python-headless
+numpy
 requests
 fpdf
 waitress
+gunicorn
+psutil
+werkzeug

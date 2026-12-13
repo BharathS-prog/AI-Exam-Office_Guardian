@@ -541,50 +541,257 @@ function setServerStatus(online) {
 }
 
 // ---------------------------------------------------------------------------
-// Camera Service Controls & Summary Metrics (Phase 1)
+// Browser MediaDevices Camera & AI Frame Streaming (Single-Link Mode)
 // ---------------------------------------------------------------------------
-async function startCameraMonitoring() {
-  const sid = App.currentSession === 'ALL' ? 'DEMO_SESSION' : App.currentSession;
-  const btn = $('startCameraBtn');
-  if (btn) btn.disabled = true;
+const BrowserCam = {
+  stream: null,
+  active: false,
+  inFlight: false,
+  timer: null,
+  captureCanvas: null,
+  deviceId: '',
+  facingMode: '',
+  lastDetections: { people: [], objects: [], frame_w: 640, frame_h: 480 }
+};
+
+async function populateCameraDevices() {
+  const sel = $('cameraDeviceSelect');
+  if (!sel || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
   try {
-    const res = await fetch('/api/camera/start', {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter(d => d.kind === 'videoinput');
+    const prev = sel.value;
+    sel.innerHTML = '<option value="">Default Camera (Auto)</option>' +
+      '<option value="facing:user">Front Camera (User)</option>' +
+      '<option value="facing:environment">Rear Camera (Environment)</option>';
+    cams.forEach((cam, idx) => {
+      const opt = document.createElement('option');
+      opt.value = cam.deviceId;
+      opt.textContent = cam.label || `Camera ${idx + 1}`;
+      sel.appendChild(opt);
+    });
+    if (prev) sel.value = prev;
+  } catch (e) {}
+}
+
+function switchBrowserCamera(val) {
+  if (val && val.startsWith('facing:')) {
+    BrowserCam.facingMode = val.split(':')[1];
+    BrowserCam.deviceId = '';
+  } else {
+    BrowserCam.deviceId = val || '';
+    BrowserCam.facingMode = '';
+  }
+  if (BrowserCam.active) {
+    stopCameraMonitoring(true).then(() => startCameraMonitoring());
+  }
+}
+
+function _attachStreamToVideo(stream) {
+  ['overviewCameraVideo', 'liveCameraVideo'].forEach(vidId => {
+    const v = $(vidId);
+    if (v) {
+      v.srcObject = stream;
+      v.style.display = 'block';
+      v.play().catch(() => {});
+    }
+  });
+  ['overviewOverlayCanvas', 'liveOverlayCanvas'].forEach(cId => {
+    const c = $(cId);
+    if (c) c.style.display = 'block';
+  });
+  if ($('overviewVideoPlaceholder')) $('overviewVideoPlaceholder').style.display = 'none';
+  if ($('liveVideoPlaceholder')) $('liveVideoPlaceholder').style.display = 'none';
+}
+
+function _detachStreamFromVideo() {
+  ['overviewCameraVideo', 'liveCameraVideo'].forEach(vidId => {
+    const v = $(vidId);
+    if (v) {
+      v.srcObject = null;
+      v.style.display = 'none';
+    }
+  });
+  ['overviewOverlayCanvas', 'liveOverlayCanvas'].forEach(cId => {
+    const c = $(cId);
+    if (c) {
+      const ctx = c.getContext('2d');
+      ctx && ctx.clearRect(0, 0, c.width, c.height);
+      c.style.display = 'none';
+    }
+  });
+  if ($('overviewVideoPlaceholder')) $('overviewVideoPlaceholder').style.display = 'block';
+  if ($('liveVideoPlaceholder')) $('liveVideoPlaceholder').style.display = 'block';
+}
+
+function _drawDetectionsOverlay(det) {
+  BrowserCam.lastDetections = det;
+  const fw = det.frame_w || 640;
+  const fh = det.frame_h || 480;
+  ['overviewOverlayCanvas', 'liveOverlayCanvas'].forEach(cId => {
+    const canvas = $(cId);
+    if (!canvas || canvas.style.display === 'none') return;
+    if (canvas.width !== fw || canvas.height !== fh) {
+      canvas.width = fw;
+      canvas.height = fh;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, fw, fh);
+
+    (det.objects || []).forEach(obj => {
+      const [x1, y1, x2, y2] = obj.box;
+      ctx.strokeStyle = obj.color || '#00ff80';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      ctx.fillStyle = obj.color || '#00ff80';
+      ctx.font = 'bold 13px Inter, sans-serif';
+      ctx.fillText(obj.label || '', x1, Math.max(14, y1 - 5));
+    });
+
+    (det.people || []).forEach(p => {
+      const [x1, y1, x2, y2] = p.box;
+      ctx.strokeStyle = p.color || '#10b981';
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      ctx.fillStyle = p.color || '#10b981';
+      ctx.font = 'bold 13px Inter, sans-serif';
+      ctx.fillText(`${p.user_id} | ${p.status} | ${p.score}/100`, x1, Math.max(16, y1 - 6));
+    });
+  });
+}
+
+async function _captureAndSendFrame() {
+  if (!BrowserCam.active || BrowserCam.inFlight) return;
+  const video = $('overviewCameraVideo') || $('liveCameraVideo');
+  if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+
+  if (!BrowserCam.captureCanvas) {
+    BrowserCam.captureCanvas = document.createElement('canvas');
+  }
+  const cw = 640;
+  const ch = Math.round((video.videoHeight / video.videoWidth) * cw) || 480;
+  BrowserCam.captureCanvas.width = cw;
+  BrowserCam.captureCanvas.height = ch;
+
+  const ctx = BrowserCam.captureCanvas.getContext('2d');
+  ctx.drawImage(video, 0, 0, cw, ch);
+  const b64Jpeg = BrowserCam.captureCanvas.toDataURL('image/jpeg', 0.72);
+  const sid = App.currentSession === 'ALL' ? 'DEMO_SESSION' : App.currentSession;
+
+  BrowserCam.inFlight = true;
+  try {
+    const res = await fetch('/api/stream/frame', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sid })
+      body: JSON.stringify({ session_id: sid, image: b64Jpeg, display_fps: 4.0 })
     });
-    const data = await res.json();
-    if (res.ok && data.ok) {
-      showToast(data.already_running ? `Camera already active (PID ${data.pid})` : `Camera monitoring started for ${data.session_id}`, 'success');
-      fetchDashboardData(true);
-    } else {
-      showToast(data.error || 'Failed to start camera monitor', 'danger');
+    if (res.ok) {
+      const det = await res.json();
+      if (det.ok) {
+        _drawDetectionsOverlay(det);
+        if (Array.isArray(det.events_triggered) && det.events_triggered.length > 0) {
+          det.events_triggered.forEach(ev => {
+            showToast(`${ev.violation_type} (${ev.user_id})`, 'danger', 'Review Signal Recorded');
+          });
+          fetchViolations();
+        }
+      }
     }
   } catch (e) {
-    showToast('Network error starting camera monitor', 'danger');
+    console.debug('Frame stream error:', e);
+  } finally {
+    BrowserCam.inFlight = false;
+  }
+}
+
+async function startCameraMonitoring() {
+  const sid = App.currentSession === 'ALL' ? 'DEMO_SESSION' : App.currentSession;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    const msg = 'Browser camera API (getUserMedia) requires HTTPS or localhost.';
+    if ($('cameraPermissionMsg')) $('cameraPermissionMsg').textContent = msg;
+    showToast(msg, 'danger');
+    return;
+  }
+
+  const btn = $('startCameraBtn');
+  if (btn) btn.disabled = true;
+
+  try {
+    const videoConstraints = { width: { ideal: 640 }, height: { ideal: 480 } };
+    if (BrowserCam.deviceId) {
+      videoConstraints.deviceId = { exact: BrowserCam.deviceId };
+    } else if (BrowserCam.facingMode) {
+      videoConstraints.facingMode = { ideal: BrowserCam.facingMode };
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+    BrowserCam.stream = stream;
+    BrowserCam.active = true;
+
+    const track = stream.getVideoTracks()[0];
+    if (track) {
+      track.onended = () => {
+        showToast('Camera disconnected. Attempting cleanup...', 'danger');
+        stopCameraMonitoring(false);
+      };
+    }
+
+    _attachStreamToVideo(stream);
+    await populateCameraDevices();
+
+    if (BrowserCam.timer) clearInterval(BrowserCam.timer);
+    BrowserCam.timer = setInterval(_captureAndSendFrame, 250);
+
+    showToast(`Browser camera active for ${sid}`, 'success');
+    fetchDashboardData(true);
+  } catch (err) {
+    let msg = `Camera error: ${err.message}`;
+    if (err.name === 'NotAllowedError') {
+      msg = 'Camera permission denied. Please allow camera access in your browser address bar and retry.';
+    } else if (err.name === 'NotFoundError') {
+      msg = 'No webcam found on this device.';
+    } else if (err.name === 'NotReadableError') {
+      msg = 'Webcam is currently in use by another application.';
+    }
+    if ($('cameraPermissionMsg')) $('cameraPermissionMsg').textContent = msg;
+    showToast(msg, 'danger', 'Camera Unavailable');
   } finally {
     if (btn) btn.disabled = false;
   }
 }
 
-async function stopCameraMonitoring() {
-  const btn = $('stopCameraBtn');
-  if (btn) btn.disabled = true;
-  try {
-    const res = await fetch('/api/camera/stop', { method: 'POST' });
-    const data = await res.json();
-    if (res.ok && data.ok) {
-      showToast('Camera monitoring stopped.', 'info');
-      fetchDashboardData(true);
-    } else {
-      showToast(data.error || 'Failed to stop camera monitor', 'danger');
-    }
-  } catch (e) {
-    showToast('Network error stopping camera monitor', 'danger');
-  } finally {
-    if (btn) btn.disabled = false;
+async function stopCameraMonitoring(silent = false) {
+  BrowserCam.active = false;
+  if (BrowserCam.timer) {
+    clearInterval(BrowserCam.timer);
+    BrowserCam.timer = null;
   }
+  if (BrowserCam.stream) {
+    BrowserCam.stream.getTracks().forEach(t => t.stop());
+    BrowserCam.stream = null;
+  }
+  _detachStreamFromVideo();
+
+  const sid = App.currentSession === 'ALL' ? 'DEMO_SESSION' : App.currentSession;
+  try {
+    await fetch('/api/stream/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sid })
+    });
+  } catch (e) {}
+
+  if (!silent) showToast('Camera monitoring stopped.', 'info');
+  fetchDashboardData(true);
 }
+
+window.addEventListener('beforeunload', () => {
+  if (BrowserCam.active && navigator.sendBeacon) {
+    const sid = App.currentSession === 'ALL' ? 'DEMO_SESSION' : App.currentSession;
+    navigator.sendBeacon('/api/stream/stop', new Blob([JSON.stringify({ session_id: sid })], { type: 'application/json' }));
+  }
+});
 
 function renderMetrics(stats, state, health) {
   $('metricPeopleCount').textContent = stats.people_currently_detected ?? 0;
@@ -603,14 +810,15 @@ function renderMetrics(stats, state, health) {
   }
 
   const camInfo = (health && health.camera) ? health.camera : {};
-  const procRunning = Boolean(camInfo.running);
-  const hasLiveFeed = Boolean((state && state.camera_active) || camInfo.camera_active);
+  const procRunning = Boolean(camInfo.running || BrowserCam.active);
+  const hasLiveFeed = Boolean((state && state.camera_active) || camInfo.camera_active || BrowserCam.active);
 
   const cameraPill = $('cameraStatusPill');
   if (cameraPill) {
     if (hasLiveFeed) {
       cameraPill.className = 'status-pill online';
-      cameraPill.innerHTML = `<span class="pulse-dot"></span> STREAM ACTIVE${camInfo.display_fps ? ' • ' + camInfo.display_fps + ' FPS' : ''}`;
+      const fpsVal = (state && state.inference_fps) || camInfo.display_fps || 0;
+      cameraPill.innerHTML = `<span class="pulse-dot"></span> STREAM ACTIVE${fpsVal ? ' • ' + fpsVal + ' FPS' : ''}`;
     } else if (procRunning) {
       cameraPill.className = 'status-pill alert';
       cameraPill.textContent = 'INITIALIZING CAMERA...';

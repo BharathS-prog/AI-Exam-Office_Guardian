@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: ai-exam-office-guardian
+    runtime: docker
+    plan: standard
+    autoDeploy: true
+    healthCheckPath: /health
+    disk:
+      name: guardian-persistent-data
+      mountPath: /data
+      sizeGB: 5
+    envVars:
+      - key: GUARDIAN_DATA_DIR
+        value: /data
+      - key: AUTO_START_CAMERA
+        value: "0"
+      - key: GUARDIAN_SECRET_KEY
+        generateValue: true
+      - key: TORCH_THREADS
+        value: "2"

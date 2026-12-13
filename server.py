@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from flask import Flask, jsonify, render_template, request, send_from_directory, Response
 from werkzeug.utils import secure_filename
+from werkzeug.middleware.proxy_fix import ProxyFix
 from report_generator import generate_session_pdf
 
 try:
@@ -21,11 +22,13 @@ except ImportError:
     psutil = None
 
 # ---------------------------------------------------------------------------
-# Configuration & Paths
+# Configuration & Paths (Supports Persistent Disk via GUARDIAN_DATA_DIR)
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "exam_guardian.db"
-EVIDENCE_DIR = BASE_DIR / "evidence"
+DATA_DIR = Path(os.environ.get("GUARDIAN_DATA_DIR") or BASE_DIR)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "exam_guardian.db"
+EVIDENCE_DIR = DATA_DIR / "evidence"
 EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
 
 # Logging configuration
@@ -41,7 +44,33 @@ app = Flask(
     template_folder=str(BASE_DIR / "templates"),
     static_folder=str(BASE_DIR / "static")
 )
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # 12 MB max request body
+app.config["SECRET_KEY"] = os.environ.get("GUARDIAN_SECRET_KEY", "guardian-dev-secret-change-in-prod")
+
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_BUCKETS = {}
+
+
+def _check_rate_limit(key, max_calls=30, window_sec=10.0):
+    now = time.monotonic()
+    with _RATE_LIMIT_LOCK:
+        bucket = _RATE_LIMIT_BUCKETS.get(key, [])
+        bucket = [t for t in bucket if now - t < window_sec]
+        if len(bucket) >= max_calls:
+            _RATE_LIMIT_BUCKETS[key] = bucket
+            return False
+        bucket.append(now)
+        _RATE_LIMIT_BUCKETS[key] = bucket
+        return True
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 # In-memory live state registry per session ID
 # Format: { session_id: { "timestamp": iso, "people": [...], "people_count": int, "camera_active": bool, ... } }
@@ -485,16 +514,22 @@ def health():
             pass
 
     cam_status = camera_manager.get_status()
+    ve_models = {}
+    try:
+        from vision_engine import vision_engine
+        ve_models = vision_engine.models_status
+    except Exception:
+        pass
     models_on_disk = {
         "detector": {"name": "yolov8s.pt" if (BASE_DIR / "yolov8s.pt").is_file() else "yolov8n.pt",
                      "exists": (BASE_DIR / "yolov8s.pt").is_file() or (BASE_DIR / "yolov8n.pt").is_file(),
-                     "loaded": cam_status.get("models", {}).get("detector", {}).get("loaded", False)},
+                     "loaded": bool(cam_status.get("models", {}).get("detector", {}).get("loaded") or ve_models.get("detector", {}).get("loaded"))},
         "pose": {"name": "yolov8n-pose.pt",
                  "exists": (BASE_DIR / "yolov8n-pose.pt").is_file(),
-                 "loaded": cam_status.get("models", {}).get("pose", {}).get("loaded", False)},
+                 "loaded": bool(cam_status.get("models", {}).get("pose", {}).get("loaded") or ve_models.get("pose", {}).get("loaded"))},
         "classifier": {"name": "guardian_classifier.pt",
                        "exists": (BASE_DIR / "guardian_classifier.pt").is_file(),
-                       "loaded": cam_status.get("models", {}).get("classifier", {}).get("loaded", False)}
+                       "loaded": bool(cam_status.get("models", {}).get("classifier", {}).get("loaded") or ve_models.get("classifier", {}).get("loaded"))}
     }
 
     return jsonify({
@@ -611,6 +646,153 @@ def update_state():
         "received_at": now_iso
     }
     return jsonify({"ok": True, "session_id": session_id})
+
+
+# ---------------------------------------------------------------------------
+# Browser WebRTC/MediaDevices Frame Streaming API (Single-Link Mode)
+# ---------------------------------------------------------------------------
+@app.post("/api/stream/frame")
+def process_browser_frame():
+    """
+    Receives a compressed JPEG frame from the browser getUserMedia() stream,
+    runs shared VisionEngine (YOLOv8s + Pose + Classifier) with session rules,
+    persists triggered events & evidence to SQLite/disk, and returns detections.
+    """
+    client_ip = request.remote_addr or "unknown"
+    if not _check_rate_limit(f"stream:{client_ip}", max_calls=120, window_sec=10.0):
+        return jsonify({"ok": False, "error": "Stream rate limit exceeded"}), 429
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "JSON payload required"}), 400
+
+    session_id = str(data.get("session_id") or "DEMO_SESSION").strip().upper()
+    if session_id == "ALL":
+        session_id = "DEMO_SESSION"
+
+    encoded = data.get("image")
+    if not encoded or not isinstance(encoded, str):
+        return jsonify({"ok": False, "error": "Missing 'image' base64 payload"}), 400
+
+    try:
+        if "," in encoded and "base64" in encoded:
+            encoded = encoded.split(",", 1)[1]
+        img_bytes = base64.b64decode(encoded.strip(), validate=False)
+        if len(img_bytes) < 100 or len(img_bytes) > 2 * 1024 * 1024:
+            return jsonify({"ok": False, "error": "Frame size out of bounds (100B - 2MB)"}), 400
+
+        import cv2
+        import numpy as np
+        arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame_bgr is None or frame_bgr.size == 0:
+            return jsonify({"ok": False, "error": "Invalid JPEG frame"}), 400
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Frame decode failed: {exc}"}), 400
+
+    # Fetch session config from SQLite
+    session_cfg = get_session_config("EXAM")
+    session_status = "ACTIVE"
+    try:
+        with get_db() as conn:
+            row = conn.execute("SELECT session_type, status, rules_json FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if row:
+                stype = normalize_session_type(row["session_type"])
+                session_cfg = dict(get_session_config(stype))
+                session_status = row["status"] or "ACTIVE"
+                if row["rules_json"]:
+                    try:
+                        session_cfg["rules"] = json.loads(row["rules_json"])
+                    except Exception:
+                        pass
+            else:
+                now_iso = datetime.now().isoformat(timespec="seconds")
+                conn.execute("""
+                    INSERT OR IGNORE INTO sessions
+                    (session_id, session_name, session_type, duration_minutes, status, rules_json, created_at, started_at)
+                    VALUES (?, ?, 'EXAM', 60, 'ACTIVE', ?, ?, ?)
+                """, (session_id, f"Session {session_id}", json.dumps(session_cfg["rules"]), now_iso, now_iso))
+                conn.commit()
+    except Exception as exc:
+        logger.warning("Could not load session config for %s: %s", session_id, exc)
+
+    session_cfg["status"] = session_status
+
+    from vision_engine import vision_engine
+    res = vision_engine.process_frame(frame_bgr, session_id=session_id, session_config=session_cfg)
+    if not res.get("ok"):
+        return jsonify(res), 500
+
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    people = res["people"]
+    live_sessions[session_id] = {
+        "session_id": session_id,
+        "timestamp": now_iso,
+        "people": people,
+        "people_count": len(people),
+        "camera_active": True,
+        "camera_index": 0,
+        "camera_backend": "BROWSER_MEDIA",
+        "is_black_screen": False,
+        "inference_ready": True,
+        "detector_failed": False,
+        "display_fps": float(data.get("display_fps", 0.0) or 0.0),
+        "inference_fps": res["inference_fps"],
+        "inference_latency_ms": res["inference_latency_ms"],
+        "models": res["models"],
+        "status": "ACTIVE" if people else "NO_PERSON_DETECTED",
+        "received_at": now_iso,
+    }
+
+    # Persist any triggered events + evidence screenshot to disk & SQLite
+    saved_events = []
+    if res["events_triggered"]:
+        try:
+            with get_db() as conn:
+                cur = conn.cursor()
+                for ev in res["events_triggered"]:
+                    file_ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                    fname = f"{safe_name(session_id)}_{safe_name(ev['user_id'])}_{file_ts}.jpg"
+                    (EVIDENCE_DIR / fname).write_bytes(img_bytes)
+                    ev_path = f"evidence/{fname}"
+                    cur.execute("""
+                        INSERT INTO violations
+                        (session_id, user_id, violation_type, score, status, timestamp, evidence_path)
+                        VALUES (?, ?, ?, ?, 'PENDING', ?, ?)
+                    """, (session_id, ev["user_id"], ev["violation_type"], ev["score"], now_iso, ev_path))
+                    saved_events.append({"id": cur.lastrowid, **ev, "evidence_path": ev_path})
+                conn.commit()
+        except Exception as exc:
+            logger.exception("Failed to save browser stream event: %s", exc)
+
+    return jsonify({
+        "ok": True,
+        "session_id": session_id,
+        "session_type": session_cfg.get("session_type", "EXAM"),
+        "frame_w": res["frame_w"],
+        "frame_h": res["frame_h"],
+        "people": people,
+        "objects": res["objects"],
+        "events_triggered": saved_events,
+        "inference_latency_ms": res["inference_latency_ms"],
+        "inference_fps": res["inference_fps"],
+        "models": res["models"],
+    })
+
+
+@app.post("/api/stream/stop")
+def stop_browser_stream():
+    data = request.get_json(silent=True) or {}
+    session_id = str(data.get("session_id") or "DEMO_SESSION").strip().upper()
+    if session_id in live_sessions:
+        live_sessions[session_id]["camera_active"] = False
+        live_sessions[session_id]["status"] = "STOPPED"
+    try:
+        from vision_engine import vision_engine
+        vision_engine.clear_session(session_id)
+    except Exception:
+        pass
+    return jsonify({"ok": True, "session_id": session_id, "status": "STOPPED"})
 
 # ---------------------------------------------------------------------------
 # Review Events & Violations API
@@ -1558,8 +1740,9 @@ if __name__ == "__main__":
     logger.info("   Student Portal: http://%s:%d/login", host, port)
     logger.info("==================================================")
 
-    # Auto-start managed camera monitoring service once on server startup
-    if os.environ.get("AUTO_START_CAMERA", "1") != "0" and os.environ.get("WERKZEUG_RUN_MAIN") != "false":
+    # Auto-start local OpenCV camera only when explicitly enabled (AUTO_START_CAMERA=1)
+    # In Single-Link / Browser Camera mode (default), the dashboard captures via getUserMedia()
+    if os.environ.get("AUTO_START_CAMERA", "0") == "1" and os.environ.get("WERKZEUG_RUN_MAIN") != "false":
         default_sid = os.environ.get("GUARDIAN_SESSION", "DEMO_SESSION")
         camera_manager.start(session_id=default_sid)
 
