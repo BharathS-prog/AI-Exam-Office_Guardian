@@ -159,7 +159,7 @@ function initNavigation() {
 async function loadSessionsList() {
   const container = $('sessionsListContainer');
   try {
-    const res = await fetch('/api/sessions');
+    const res = await apiFetch('/api/sessions');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const sessions = await res.json();
     App.sessions = Array.isArray(sessions) ? sessions : [];
@@ -289,7 +289,7 @@ function renderSessionsView(sessions) {
           ` : `
             <button class="btn btn-success btn-sm" onclick="sessionLifecycleAction('${escapeHtml(s.session_id)}', 'start')">Start</button>
           `)}
-          <button class="btn btn-secondary btn-sm" title="Download Official PDF Audit Report" onclick="window.open('/api/report/${encodeURIComponent(s.session_id)}/pdf', '_blank')">PDF</button>
+          <button class="btn btn-secondary btn-sm" title="Download Official PDF Audit Report" onclick="window.open(apiUrl('/api/report/${encodeURIComponent(s.session_id)}/pdf'), '_blank')">PDF</button>
         </div>
       </div>
     `;
@@ -335,7 +335,7 @@ async function submitCreateSession(startNow = true) {
     }
   };
   try {
-    const res = await fetch('/api/sessions', {
+    const res = await apiFetch('/api/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -357,7 +357,7 @@ async function submitCreateSession(startNow = true) {
 
 async function sessionLifecycleAction(sid, action) {
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
+    const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action })
@@ -383,7 +383,7 @@ async function openSessionDetails(sid) {
   body.innerHTML = '<div style="color:var(--text-dim); padding:16px;">Loading session details...</div>';
   modal.classList.add('open');
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`);
+    const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`);
     const d = await res.json();
     if (!res.ok || !d.ok) {
       body.innerHTML = `<div style="color:var(--danger);">Error: ${escapeHtml(d.error || 'Not found')}</div>`;
@@ -476,9 +476,9 @@ async function fetchDashboardData(forceRefreshAll = false) {
   const t0 = performance.now();
   try {
     const [healthRes, stateRes, statsRes] = await Promise.all([
-      fetch('/health', { cache: 'no-store' }),
-      fetch(`/api/state?session_id=${sid}`, { cache: 'no-store' }),
-      fetch(`/api/stats?session_id=${sid}`, { cache: 'no-store' })
+      apiFetch('/health', { cache: 'no-store' }),
+      apiFetch(`/api/state?session_id=${sid}`, { cache: 'no-store' }),
+      apiFetch(`/api/stats?session_id=${sid}`, { cache: 'no-store' })
     ]);
 
     if (!healthRes.ok || !stateRes.ok || !statsRes.ok) {
@@ -685,7 +685,7 @@ async function _captureAndSendFrame() {
 
   BrowserCam.inFlight = true;
   try {
-    const res = await fetch('/api/stream/frame', {
+    const res = await apiFetch('/api/stream/frame', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_id: sid, image: b64Jpeg, display_fps: 4.0 })
@@ -779,7 +779,7 @@ async function stopCameraMonitoring(silent = false) {
 
   const sid = App.currentSession === 'ALL' ? 'DEMO_SESSION' : App.currentSession;
   try {
-    await fetch('/api/stream/stop', {
+    await apiFetch('/api/stream/stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_id: sid })
@@ -793,7 +793,7 @@ async function stopCameraMonitoring(silent = false) {
 window.addEventListener('beforeunload', () => {
   if (BrowserCam.active && navigator.sendBeacon) {
     const sid = App.currentSession === 'ALL' ? 'DEMO_SESSION' : App.currentSession;
-    navigator.sendBeacon('/api/stream/stop', new Blob([JSON.stringify({ session_id: sid })], { type: 'application/json' }));
+    navigator.sendBeacon(apiUrl('/api/stream/stop'), new Blob([JSON.stringify({ session_id: sid })], { type: 'application/json' }));
   }
 });
 
@@ -904,7 +904,7 @@ async function fetchViolations() {
   if (categoryFilter) url += `&category=${encodeURIComponent(categoryFilter)}`;
 
   try {
-    const res = await fetch(url);
+    const res = await apiFetch(url);
     if (!res.ok) return;
     const data = await res.json();
     App.violations = Array.isArray(data) ? data : [];
@@ -982,7 +982,7 @@ function renderViolationsTable(events) {
         <td>
           <div style="display: flex; gap: 6px;">
             ${e.evidence_url ? `
-              <button class="btn btn-secondary btn-sm" onclick="openLightbox('${e.evidence_url}', '${escapeHtml(e.user_id)}', '${escapeHtml(e.violation_type)}', '${escapeHtml(e.timestamp)}', ${e.score}, ${e.id})">
+              <button class="btn btn-secondary btn-sm" onclick="openLightbox('${apiUrl(e.evidence_url)}', '${escapeHtml(e.user_id)}', '${escapeHtml(e.violation_type)}', '${escapeHtml(e.timestamp)}', ${e.score}, ${e.id})">
                 Preview
               </button>
             ` : '<span style="color: var(--text-dim); font-size: 11px;">No image</span>'}
@@ -1017,7 +1017,7 @@ function renderViolationsTable(events) {
 
 async function updateEventStatus(id, newStatus) {
   try {
-    const res = await fetch(`/api/violations/${id}`, {
+    const res = await apiFetch(`/api/violations/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: newStatus })
@@ -1039,7 +1039,7 @@ async function updateEventStatus(id, newStatus) {
 async function fetchEvidence() {
   const sid = encodeURIComponent(App.currentSession);
   try {
-    const res = await fetch(`/api/evidence_list?session_id=${sid}&limit=250`);
+    const res = await apiFetch(`/api/evidence_list?session_id=${sid}&limit=250`);
     if (!res.ok) return;
     const items = await res.json();
     App.evidenceItems = Array.isArray(items) ? items : [];
@@ -1070,9 +1070,9 @@ function renderEvidenceGallery(items) {
   }
 
   grid.innerHTML = items.map(item => `
-    <div class="gallery-card" onclick="openLightbox('${item.url}', '${escapeHtml(item.user_id)}', '${escapeHtml(item.violation_type)}', '${escapeHtml(item.timestamp)}', ${item.score}, ${item.id})">
+    <div class="gallery-card" onclick="openLightbox('${apiUrl(item.url)}', '${escapeHtml(item.user_id)}', '${escapeHtml(item.violation_type)}', '${escapeHtml(item.timestamp)}', ${item.score}, ${item.id})">
       <div class="gallery-thumb-wrap">
-        <img class="gallery-thumb" src="${item.url}" alt="Evidence #${item.id}" loading="lazy" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'100\\' height=\\'100\\'><rect fill=\\'%23111827\\' width=\\'100\\' height=\\'100\\'/><text fill=\\'%236b7280\\' x=\\'50%\\' y=\\'50%\\' text-anchor=\\'middle\\'>Missing Image</text></svg>'">
+        <img class="gallery-thumb" src="${apiUrl(item.url)}" alt="Evidence #${item.id}" loading="lazy" onerror="this.src='data:image/svg+xml;utf8,<svg xmlns=\\'http://www.w3.org/2000/svg\\' width=\\'100\\' height=\\'100\\'><rect fill=\\'%23111827\\' width=\\'100\\' height=\\'100\\'/><text fill=\\'%236b7280\\' x=\\'50%\\' y=\\'50%\\' text-anchor=\\'middle\\'>Missing Image</text></svg>'">
       </div>
       <div class="gallery-info">
         <div class="gallery-title">
@@ -1140,7 +1140,7 @@ async function fetchAnalyticsReport() {
   if (evType) url += `&event_type=${encodeURIComponent(evType)}`;
 
   try {
-    const res = await fetch(url, { cache: 'no-store' });
+    const res = await apiFetch(url, { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     if (!data.ok) throw new Error(data.error || 'Analytics error');
@@ -1493,7 +1493,7 @@ function refreshActiveView() {
 function initSocketIO() {
   if (typeof io === 'undefined') return;
   try {
-    const socket = io({ transports: ['websocket', 'polling'] });
+    const socket = io(apiUrl('/'), { transports: ['websocket', 'polling'], withCredentials: true });
     socket.on('connect', () => {
       App.socketConnected = true;
       if (App.pollTimer) {
@@ -1602,5 +1602,5 @@ document.addEventListener('DOMContentLoaded', () => {
 function downloadCurrentSessionPDF() {
   const sid = encodeURIComponent(App.currentSession || 'DEMO_SESSION');
   showToast(`Generating audit PDF for session ${App.currentSession}...`, 'info');
-  window.open(`/api/report/${sid}/pdf`, '_blank');
+  window.open(apiUrl(`/api/report/${sid}/pdf`), '_blank');
 }

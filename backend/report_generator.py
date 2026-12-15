@@ -4,7 +4,7 @@ from datetime import datetime
 from fpdf import FPDF
 
 BASE_DIR = Path(__file__).resolve().parent
-EVIDENCE_DIR = BASE_DIR / "evidence"
+EVIDENCE_DIR = Path(os.environ.get("GUARDIAN_DATA_DIR") or BASE_DIR) / "evidence"
 
 class GuardianPDFReport(FPDF):
     def __init__(self, session_id):

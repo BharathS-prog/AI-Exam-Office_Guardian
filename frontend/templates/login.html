@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="api-base-url" content="{{ api_base_url }}">
   <title>Candidate Portal Login | AI Exam Guardian</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -50,11 +51,11 @@
   </div>
 
   <h2 style="font-size: 20px; font-weight: 800; color: var(--text-main); margin-bottom: 6px;">Guardian Candidate Portal</h2>
-  <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 24px;">Sign in with your assigned Student or Employee ID</p>
+  <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 24px;">Sign in with your assigned Student, Faculty, or Employee ID</p>
 
   <form id="loginForm" onsubmit="event.preventDefault(); handleLogin();">
     <input type="text" id="sid" class="auth-input" placeholder="User ID (e.g. 001)" required autocomplete="username">
-    <input type="password" id="pwd" class="auth-input" placeholder="Password (default: 1234)" required autocomplete="current-password">
+    <input type="password" id="pwd" class="auth-input" placeholder="Password" required autocomplete="current-password">
     <button type="submit" class="btn btn-primary" style="width: 100%; height: 44px; justify-content: center; font-size: 14px; margin-top: 6px;">
       Authenticate &amp; Start Session
     </button>
@@ -67,6 +68,7 @@
   </div>
 </div>
 
+<script src="/static/js/api.js"></script>
 <script>
   async function handleLogin() {
     const errorBox = document.getElementById('loginError');
@@ -76,16 +78,18 @@
     const password = document.getElementById('pwd').value;
 
     try {
-      const res = await fetch('/api/login', {
+      const res = await apiFetch('/api/login', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ user_id: userId, password: password })
       });
       const data = await res.json();
       if (data.success) {
-        localStorage.setItem('current_student_id', data.student_id);
-        localStorage.setItem('current_student_name', data.name);
-        window.location.href = '/session';
+        if (data.role === 'Student') {
+          window.location.href = apiUrl('/session');
+        } else {
+          window.location.href = apiUrl('/');
+        }
       } else {
         errorBox.textContent = data.message || 'Authentication failed.';
         errorBox.style.display = 'block';

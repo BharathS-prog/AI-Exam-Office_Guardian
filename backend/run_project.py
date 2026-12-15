@@ -9,9 +9,12 @@ BASE_DIR = Path(__file__).resolve().parent
 
 def get_python_executable():
     """Returns venv python if available, else current sys.executable."""
-    venv_py = BASE_DIR / "venv" / "Scripts" / "python.exe"
-    if venv_py.is_file():
-        return str(venv_py)
+    for venv_py in (
+        BASE_DIR / ".venv" / "Scripts" / "python.exe",
+        BASE_DIR / "venv" / "Scripts" / "python.exe",
+    ):
+        if venv_py.is_file():
+            return str(venv_py)
     return sys.executable
 
 def start_project():

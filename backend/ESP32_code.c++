@@ -11,6 +11,8 @@ const char* password = "YOUR_WIFI_PASSWORD";
 // ─── SERVER API ───────────────────────
 const char* serverURL = "http://192.168.1.5:5000/api/device"; 
 // ⚠️ Replace with your PC IP (not 127.0.0.1)
+// Set this to the same value as the server's GUARDIAN_API_TOKEN.
+const char* guardianApiToken = "REPLACE_WITH_GUARDIAN_API_TOKEN";
 
 // ─── BLE SCAN SETTINGS ────────────────
 BLEScan* pBLEScan;
@@ -64,6 +66,7 @@ void sendToServer(String mac, int rssi) {
     HTTPClient http;
     http.begin(serverURL);
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("Authorization", String("Bearer ") + guardianApiToken);
 
     String json = "{";
     json += "\"device_id\":\"" + mac + "\",";

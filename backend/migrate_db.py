@@ -46,22 +46,6 @@ def migrate():
         )
     """)
     
-    # Ensure a default test user exists if table is empty
-    cur.execute("SELECT COUNT(*) FROM users")
-    user_count = cur.fetchone()[0]
-    if user_count == 0:
-        import hashlib
-        hashed_pwd = hashlib.sha256("1234".encode()).hexdigest()
-        cur.execute(
-            "INSERT INTO users (user_id, name, role, password) VALUES (?, ?, ?, ?)",
-            ("001", "Shiva", "Student", hashed_pwd)
-        )
-        cur.execute(
-            "INSERT INTO users (user_id, name, role, password) VALUES (?, ?, ?, ?)",
-            ("admin", "Administrator", "Faculty", hashlib.sha256("admin123".encode()).hexdigest())
-        )
-        print("[DB MIGRATE] Seeded default users (001 and admin)")
-        
     conn.commit()
     
     cur.execute("PRAGMA table_info(violations)")

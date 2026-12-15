@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="api-base-url" content="{{ api_base_url }}">
   <title>Active Proctoring Session | AI Guardian</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -44,9 +45,6 @@
   </p>
 
   <div style="display:flex; gap:10px; justify-content:center;">
-    <a href="/" class="btn btn-primary">
-      Open Monitoring Dashboard &rarr;
-    </a>
     <button class="btn btn-secondary" onclick="logout()">
       Sign Out
     </button>
@@ -57,22 +55,22 @@
   </div>
 </div>
 
+<script src="/static/js/api.js"></script>
 <script>
-  const sid = localStorage.getItem('current_student_id');
-  const name = localStorage.getItem('current_student_name');
+  const sid = {{ current_user_id | tojson }};
+  const name = {{ current_user_name | tojson }};
 
   window.onload = () => {
-    if (!sid) {
-      window.location.href = '/login';
-    } else {
-      document.getElementById('user-display').innerText = `Hello, ${name || sid}`;
-      document.getElementById('sessionDisplay').innerText = `STU_${sid}`;
-    }
+    document.getElementById('user-display').innerText = `Hello, ${name || sid}`;
+    document.getElementById('sessionDisplay').innerText = `STU_${sid}`;
   };
 
-  function logout() {
-    localStorage.clear();
-    window.location.href = '/login';
+  async function logout() {
+    try { await apiFetch('/api/logout', { method: 'POST' }); } finally {
+      localStorage.removeItem('current_student_id');
+      localStorage.removeItem('current_student_name');
+      window.location.href = apiUrl('/login');
+    }
   }
 </script>
 

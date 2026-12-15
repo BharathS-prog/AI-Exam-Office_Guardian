@@ -22,6 +22,9 @@ ENV/
 # Evidence images (keep directory structure with .gitkeep)
 evidence/*.jpg
 !evidence/.gitkeep
+backend/evidence/*.jpg
+backend/evidence/**/*.jpg
+!backend/evidence/.gitkeep
 
 # IDE & Editor Settings
 .vscode/
@@ -40,6 +43,10 @@ datasets/
 runs/
 *.log
 scratch/
+frontend/node_modules/
+frontend/dist/
+backend/node_modules/
+backend/dist/
 yolov8s.pt
 yolov8n-cls.pt
 yolov8n-pose.pt
