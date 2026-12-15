@@ -101,6 +101,19 @@ class SecurityWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.client.post("/api/state", json={"session_id": self.test_session}).status_code, 401)
 
+    def test_frontend_uses_configured_api_origin(self):
+        previous_api_base_url = server.API_BASE_URL
+        server.API_BASE_URL = "https://api.example.test"
+        try:
+            response = self.client.get("/login")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(b'<meta name="api-base-url" content="https://api.example.test">', response.data)
+            script_response = self.client.get("/static/js/api.js")
+            self.assertEqual(script_response.status_code, 200)
+            script_response.close()
+        finally:
+            server.API_BASE_URL = previous_api_base_url
+
     @unittest.skipIf(server.socketio is None, "Flask-SocketIO is not installed")
     def test_socket_requires_staff_and_disconnects_on_logout(self):
         anonymous_socket = server.socketio.test_client(server.app)

@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="api-base-url" content="{{ api_base_url }}">
   <title>Active Proctoring Session | AI Guardian</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -54,6 +55,7 @@
   </div>
 </div>
 
+<script src="/static/js/api.js"></script>
 <script>
   const sid = {{ current_user_id | tojson }};
   const name = {{ current_user_name | tojson }};
@@ -64,10 +66,10 @@
   };
 
   async function logout() {
-    try { await fetch('/api/logout', { method: 'POST' }); } finally {
+    try { await apiFetch('/api/logout', { method: 'POST' }); } finally {
       localStorage.removeItem('current_student_id');
       localStorage.removeItem('current_student_name');
-      window.location.href = '/login';
+      window.location.href = apiUrl('/login');
     }
   }
 </script>

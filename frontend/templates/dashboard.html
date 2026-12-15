@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
+    <meta name="api-base-url" content="{{ api_base_url }}">
     <title>Proctor Dashboard</title>
     <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
     <style>
@@ -18,8 +19,8 @@
     <div class="container" id="dashboard"></div>
 
     <script>
-        const SERVER_URL = "http://127.0.0.1:5000";
-        const socket = io(SERVER_URL);
+        const SERVER_URL = document.querySelector('meta[name="api-base-url"]').content;
+        const socket = io(SERVER_URL || undefined, { withCredentials: true });
         const sessions = {};
 
         socket.on("violation_alert", (data) => {
@@ -56,28 +57,29 @@
         }
 
         async function viewSummary(id) {
-            const res = await fetch(`${SERVER_URL}/api/report/${id}`);
+            const res = await apiFetch(`/api/report/${id}`);
             if (res.status === 404) { alert("Report not found. Check server routes."); return; }
             const data = await res.json();
             alert(`Report for ${id}\nTotal Violations: ${data.total_violations}\nStatus: ${data.status}`);
         }
 
-        function downloadPDF(id) { window.location.href = `${SERVER_URL}/api/download_report/${id}`; }
+        function downloadPDF(id) { window.location.href = apiUrl(`/api/report/${id}/pdf`); }
 
         async function fetchEvidence() {
-            const res = await fetch(`${SERVER_URL}/api/violations`);
+            const res = await apiFetch('/api/violations');
             const list = await res.json();
             list.forEach(v => {
                 const strip = document.getElementById(`evidence-${v.user_id}`);
                 if (strip && v.evidence_url) {
-                    if (!strip.querySelector(`img[src="${SERVER_URL}${v.evidence_url}"]`)) {
+                    if (!strip.querySelector(`img[src="${apiUrl(v.evidence_url)}"]`)) {
                         const img = document.createElement("img");
-                        img.src = SERVER_URL + v.evidence_url;
+                        img.src = apiUrl(v.evidence_url);
                         strip.prepend(img);
                     }
                 }
             });
         }
     </script>
+    <script src="/static/js/api.js"></script>
 </body>
 </html>

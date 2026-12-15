@@ -19,6 +19,7 @@ from flask.sessions import SecureCookieSessionInterface
 from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
+from flask_cors import CORS
 from report_generator import generate_session_pdf
 
 try:
@@ -30,6 +31,7 @@ except ImportError:
 # Configuration & Paths (Supports Persistent Disk via GUARDIAN_DATA_DIR)
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
+FRONTEND_DIR = BASE_DIR.parent / "frontend"
 DATA_DIR = Path(os.environ.get("GUARDIAN_DATA_DIR") or BASE_DIR)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "exam_guardian.db"
@@ -46,19 +48,28 @@ logger = logging.getLogger("GuardianServer")
 
 app = Flask(
     __name__,
-    template_folder=str(BASE_DIR / "templates"),
-    static_folder=str(BASE_DIR / "static")
+    template_folder=str(FRONTEND_DIR / "templates"),
+    static_folder=str(FRONTEND_DIR / "static")
 )
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # 12 MB max request body
+cors_origins = [origin.strip() for origin in os.environ.get("GUARDIAN_CORS_ORIGINS", "").split(",") if origin.strip()]
+if "*" in cors_origins:
+    raise ValueError("GUARDIAN_CORS_ORIGINS must contain explicit origins, not '*'.")
+if cors_origins:
+    CORS(app, origins=cors_origins, supports_credentials=True)
 secret_key = os.environ.get("GUARDIAN_SECRET_KEY")
 if not secret_key:
     secret_key = secrets.token_urlsafe(32)
     logger.warning("GUARDIAN_SECRET_KEY is unset; using an ephemeral session secret. Sessions will not survive restarts.")
 app.config["SECRET_KEY"] = secret_key
 app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("GUARDIAN_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes", "on")
+cookie_samesite = os.environ.get("GUARDIAN_COOKIE_SAMESITE", "Lax").strip()
+app.config["SESSION_COOKIE_SAMESITE"] = cookie_samesite
+app.config["SESSION_COOKIE_SECURE"] = (
+    cookie_samesite.lower() == "none"
+    or os.environ.get("GUARDIAN_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes", "on")
+)
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
 API_TOKEN = os.environ.get("GUARDIAN_API_TOKEN", "")
 STAFF_SOCKET_ROOM = "guardian_staff"
@@ -74,12 +85,14 @@ class HTTPSAwareSessionInterface(SecureCookieSessionInterface):
 
 
 app.session_interface = HTTPSAwareSessionInterface()
+API_BASE_URL = (
+    os.environ.get("VITE_API_URL")
+    or os.environ.get("NEXT_PUBLIC_API_URL")
+    or ""
+).rstrip("/")
 
 try:
     from flask_socketio import SocketIO
-    cors_origins = [origin.strip() for origin in os.environ.get("GUARDIAN_CORS_ORIGINS", "").split(",") if origin.strip()]
-    if "*" in cors_origins:
-        raise ValueError("GUARDIAN_CORS_ORIGINS must contain explicit origins, not '*'.")
     socketio = SocketIO(app, cors_allowed_origins=cors_origins or None, async_mode="threading", logger=False, engineio_logger=False)
 except ImportError:
     socketio = None
@@ -115,6 +128,11 @@ def add_security_headers(response):
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     return response
+
+
+@app.context_processor
+def inject_frontend_config():
+    return {"api_base_url": API_BASE_URL}
 
 
 def _is_staff_role(role):
@@ -264,7 +282,9 @@ class CameraManager:
                             logger.error("[CameraManager] Max restarts (%d) reached. Stopped.", self.max_restarts)
 
     def _spawn_locked(self, session_id, headless=None):
-        venv_py = BASE_DIR / "venv" / "Scripts" / "python.exe"
+        venv_py = BASE_DIR / ".venv" / "Scripts" / "python.exe"
+        if not venv_py.is_file():
+            venv_py = BASE_DIR / "venv" / "Scripts" / "python.exe"
         py_exec = str(venv_py) if venv_py.is_file() else sys.executable
         script_path = str(BASE_DIR / "face_monitor.py")
         cmd = [py_exec, script_path, "--session", session_id, "--managed"]

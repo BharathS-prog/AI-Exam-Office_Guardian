@@ -10,9 +10,17 @@
 
 ---
 
+## Repository Layout
+
+- `frontend/` contains the HTML templates and static CSS/JavaScript assets.
+- `backend/` contains the Flask application, Python scripts, dependencies, and ML model weights.
+- `render.yaml` and `.env.example` remain at the repository root as deployment/configuration files.
+
+The backend serves the frontend templates and assets by default. To point a separately hosted frontend at the API, set `VITE_API_URL` or `NEXT_PUBLIC_API_URL` on the backend, allow the frontend origin in `GUARDIAN_CORS_ORIGINS`, and set `GUARDIAN_COOKIE_SAMESITE=None` for cross-site login cookies.
+
 ## 📌 Executive Overview
 
-**AI Exam & Office Guardian** is a full-stack, enterprise-grade AI monitoring and proctoring platform engineered for academic examinations and compliance-critical workplace environments. 
+**AI Exam & Office Guardian** is a full-stack, enterprise-grade AI monitoring and proctoring platform engineered for academic examinations and compliance-critical workplace environments.
 
 By marrying high-speed edge computer vision (**Ultralytics YOLOv8n + ByteTrack**) with an asynchronous **Flask REST API** and a dark-themed **SaaS Dashboard**, Guardian provides non-intrusive, real-time candidate awareness, tracking multiple individuals, detecting potential electronic devices (smartphones), and recording time-stamped visual evidence for authorized human review.
 
@@ -22,7 +30,7 @@ By marrying high-speed edge computer vision (**Ultralytics YOLOv8n + ByteTrack**
 
 ## 🌟 Key Features
 
-### 1. Computer Vision & Edge AI Pipeline (`face_monitor.py`)
+### 1. Computer Vision & Edge AI Pipeline (`backend/face_monitor.py`)
 - **YOLOv8 Real-Time Inference**: Powered by lightweight `yolov8n.pt` running CPU inference at 416x416 resolution, achieving smooth real-time tracking on standard laptops without requiring a discrete GPU.
 - **Stable Multi-Person Tracking**: Combines ByteTrack tracking IDs with spatial IoU and centroid distance matching to persist candidate identity across temporary occlusions.
 - **Dual-Cascade Head-Pose & Gaze Analysis**: Embedded OpenCV dual-cascade analysis (`haarcascade_frontalface_default.xml` & `haarcascade_profileface.xml`) evaluates cropped head ROIs in 2–5ms, flagging persistent looking-away ($>3$s) while tolerating natural brief blinks and head shifts.
@@ -30,7 +38,7 @@ By marrying high-speed edge computer vision (**Ultralytics YOLOv8n + ByteTrack**
 - **Score Decay & Event Cooldown**: Dynamically computes candidate risk index (0–100) with a 15-second cooldown and continuous score decay during normal activity.
 - **Non-Blocking Network Worker**: Captures and enqueues snapshots into an asynchronous background queue, ensuring video capture never stutters or drops frames during HTTP transmissions.
 
-### 2. Enterprise Monitoring Dashboard (`templates/index.html`)
+### 2. Enterprise Monitoring Dashboard (`frontend/templates/index.html`)
 - **Modern Dark Glassmorphism**: Designed with an ultra-sleek dark palette (`#080c16`), electric cyan accents (`#00f2fe`), crisp typography, and responsive layouts.
 - **7 Dedicated Management Panes**:
   1. **Overview**: Executive metrics, real-time radar state, candidate cards, live BLE RF scanner stats, and latest review signals.
@@ -43,14 +51,14 @@ By marrying high-speed edge computer vision (**Ultralytics YOLOv8n + ByteTrack**
 - **Live Toast Notification Engine**: Immediate auditory and visual chime alerts when high-risk events occur.
 - **Responsive Architecture**: Fully usable across desktop monitors, laptops, tablets, and mobile devices.
 
-### 3. Backend & Data Architecture (`server.py`)
+### 3. Backend & Data Architecture (`backend/server.py`)
 - **Production WSGI Active**: Powered by [Waitress](https://docs.pylonsproject.org/projects/waitress/en/stable/) running 16 high-concurrency worker threads, fully optimized for Windows production environments.
 - **Idempotent Schema Migrations**: Automatically detects and migrates legacy SQLite tables without loss of historical records or evidence files.
 - **Safe Static Evidence Delivery**: Implements path-traversal protection and secure filename sanitization for all evidence screenshots.
 - **Concurrency Locking Prevention**: SQLite connections configured with write timeouts and thread safety for multi-user access.
 - **Faculty Management & Candidate Portal**: Server-side role-based sessions, PBKDF2-SHA256 password hashes, candidate enrollment, and online test portals.
 
-### 4. Automated Incident & Audit PDF Reports (`report_generator.py`)
+### 4. Automated Incident & Audit PDF Reports (`backend/report_generator.py`)
 - **One-Click Formal Audit Dossiers**: Generates publication-ready PDF reports via `GET /api/report/<session_id>/pdf` complete with:
   - Institutional header and compliance metadata (Session ID, Generation Timestamp, Total Review Events).
   - Risk classification breakdown with visual color-coded priority ratings.
@@ -58,7 +66,7 @@ By marrying high-speed edge computer vision (**Ultralytics YOLOv8n + ByteTrack**
   - High-resolution photographic evidence exhibits embedded directly into the report.
   - Official proctor / examination administrator signature block.
 
-### 5. Hardware IoT RF Proximity Scanner (`ESP32_code.c++`)
+### 5. Hardware IoT RF Proximity Scanner (`backend/ESP32_code.c++`)
 - **Microcontroller Edge Scanner**: ESP32 firmware continuously scans the 2.4 GHz Bluetooth Low Energy (BLE) spectrum using `BLEScan`.
 - **Rogue Wireless Device Detection**: Detects smartwatches, hidden smartphones, and wireless transmitters by MAC address and Received Signal Strength (RSSI).
 - **Proximity Threshold Warning**: Automatically flags devices with immediate proximity ($RSSI \ge -50\text{ dBm}$) and sends real-time telemetry to `POST /api/device`.
@@ -75,11 +83,11 @@ flowchart TD
     end
 
     subgraph Backend ["Waitress WSGI Backend Layer (:5000)"]
-        C[REST API Router<br/>server.py]
+        C[REST API Router<br/>backend/server.py]
         D[In-Memory Session Registry]
         E[(SQLite DB<br/>exam_guardian.db)]
         F[Isolated Storage<br/>evidence/*.jpg]
-        R[PDF Report Engine<br/>report_generator.py]
+        R[PDF Report Engine<br/>backend/report_generator.py]
     end
 
     subgraph Vision ["Edge AI Vision Subsystem"]
@@ -92,7 +100,7 @@ flowchart TD
     end
 
     subgraph Hardware ["Hardware IoT Scanner"]
-        ESP[ESP32 Microcontroller<br/>ESP32_code.c++] -- "BLEScan (2.4 GHz)" --> BLE[Rogue Smartwatch/Phone]
+        ESP[ESP32 Microcontroller<br/>backend/ESP32_code.c++] -- "BLEScan (2.4 GHz)" --> BLE[Rogue Smartwatch/Phone]
         ESP -- "POST /api/device" --> C
     end
 
@@ -118,13 +126,11 @@ flowchart TD
 - Standard USB Webcam or integrated laptop camera
 
 ### 1. Activate Virtual Environment
-Open PowerShell or Command Prompt in the project root:
+Open PowerShell or Command Prompt in the repository root:
 ```powershell
-# Navigate to project folder
-cd C:\Users\Bharath\OneDrive\AI_Exam_Guardian
-
-# Activate existing virtualenv
-.\venv\Scripts\activate
+cd backend
+python -m venv .venv
+.\.venv\Scripts\activate
 ```
 
 ### 2. Verify / Install Dependencies
@@ -151,7 +157,7 @@ This script will:
 1. Boot the Flask backend server.
 2. Verify server health on `http://127.0.0.1:5000/health`.
 3. Open the Enterprise Dashboard in your default web browser.
-4. Launch the AI Computer Vision monitor (`face_monitor.py`) with on-screen HUD.
+4. Launch the AI Computer Vision monitor (`backend/face_monitor.py`) with on-screen HUD.
 
 ---
 
@@ -161,7 +167,8 @@ If you prefer launching components in separate terminal windows:
 
 ### Terminal 1: Start Backend Server (Production WSGI - Waitress)
 ```powershell
-.\venv\Scripts\activate
+cd backend
+.\.venv\Scripts\activate
 
 # Method A: Automatic Waitress WSGI runner
 python server.py
@@ -176,7 +183,8 @@ waitress-serve --port=5000 server:app
 
 ### Terminal 2: Start Camera Monitor
 ```powershell
-.\venv\Scripts\activate
+cd backend
+.\.venv\Scripts\activate
 python face_monitor.py --session DEMO_SESSION --camera 0
 ```
 - Press **Q** in the camera window to stop monitoring.
@@ -219,6 +227,7 @@ Comprehensive automated test suites are included in the repository:
 
 ### 1. Backend & Schema Test Suite
 ```powershell
+cd backend
 python test_backend.py
 ```
 - Verifies public-route access, Student/Staff authorization, legacy-hash upgrade, PBKDF2 enrollment, session logout, and fail-closed bearer-token ingestion.
@@ -227,6 +236,7 @@ python test_backend.py
 ```powershell
 # Configure GUARDIAN_ADMIN_USER_ID, GUARDIAN_ADMIN_PASSWORD, and
 # GUARDIAN_API_TOKEN; run while server.py is running.
+cd backend
 python verify_e2e.py
 ```
 - Asserts live HTTP delivery of HTML templates, CSS tokens, and JS controllers.
@@ -237,18 +247,18 @@ python verify_e2e.py
 
 ## ⚙️ Configuration Reference
 
-Important configuration settings are centralized at the top of `face_monitor.py` and `server.py`:
+Important configuration settings are centralized at the top of `backend/face_monitor.py` and `backend/server.py`:
 
 | Parameter | Default | Location | Description |
 |---|---|---|---|
-| `SERVER_URL` | `http://127.0.0.1:5000` | `face_monitor.py` | Target backend API server |
-| `MODEL_PATH` | `yolov8n.pt` | `face_monitor.py` | Path to YOLO model weights |
-| `CAMERA_INDEX` | `0` | `face_monitor.py` | Video capture device index |
-| `PERSON_CONFIDENCE` | `0.35` | `face_monitor.py` | Minimum detection confidence for person class |
-| `PHONE_CONFIDENCE` | `0.25` | `face_monitor.py` | Minimum detection confidence for cell phone class |
-| `PHONE_HITS_REQUIRED` | `3` | `face_monitor.py` | Number of hits in 8-frame window to trigger review |
-| `EVENT_COOLDOWN_SECONDS` | `15.0` | `face_monitor.py` | Cooldown period between duplicate event alerts |
-| `MAX_CONTENT_LENGTH` | `12 MB` | `server.py` | Maximum allowed HTTP request body size |
+| `SERVER_URL` | `http://127.0.0.1:5000` | `backend/face_monitor.py` | Target backend API server |
+| `MODEL_PATH` | `yolov8n.pt` | `backend/face_monitor.py` | Path to YOLO model weights |
+| `CAMERA_INDEX` | `0` | `backend/face_monitor.py` | Video capture device index |
+| `PERSON_CONFIDENCE` | `0.35` | `backend/face_monitor.py` | Minimum detection confidence for person class |
+| `PHONE_CONFIDENCE` | `0.25` | `backend/face_monitor.py` | Minimum detection confidence for cell phone class |
+| `PHONE_HITS_REQUIRED` | `3` | `backend/face_monitor.py` | Number of hits in 8-frame window to trigger review |
+| `EVENT_COOLDOWN_SECONDS` | `15.0` | `backend/face_monitor.py` | Cooldown period between duplicate event alerts |
+| `MAX_CONTENT_LENGTH` | `12 MB` | `backend/server.py` | Maximum allowed HTTP request body size |
 
 ---
 
@@ -271,6 +281,7 @@ Important configuration settings are centralized at the top of `face_monitor.py`
 - **Fix**: Check if another application (Zoom, Teams, Camera app) is using the webcam. Alternatively, try passing `--camera 1` or `--camera 2`.
 - You can also run in synthetic test mode using:
   ```powershell
+  cd backend
   python face_monitor.py --test-frames 20 --headless
   ```
 
@@ -290,3 +301,14 @@ Important configuration settings are centralized at the top of `face_monitor.py`
 ## 🚀 Deployment & Production Readiness
 1. **Production WSGI Active**: The system now utilizes [Waitress](https://docs.pylonsproject.org/projects/waitress/en/stable/) as its high-performance, multi-threaded production WSGI server. It serves requests concurrently on Windows across 16 worker threads without requiring Gunicorn/POSIX dependencies.
 2. **Reverse Proxy Configuration (Optional)**: For public production domains, place Nginx or Caddy in front of Waitress (`http://127.0.0.1:5000`) for SSL/TLS termination and HTTP/2 support.
+
+### Docker
+
+Build from the repository root so the backend image can include the frontend templates and assets:
+
+```sh
+docker build -f backend/Dockerfile -t ai-exam-office-guardian .
+docker run --rm -p 7860:7860 --env-file .env ai-exam-office-guardian
+```
+
+The backend container listens on port `7860`.

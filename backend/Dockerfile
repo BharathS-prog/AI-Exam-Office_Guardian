@@ -4,24 +4,24 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     AUTO_START_CAMERA=0 \
     HOST=0.0.0.0 \
-    PORT=10000 \
+    PORT=7860 \
     GUARDIAN_DATA_DIR=/data
 
-WORKDIR /app
+WORKDIR /app/backend
 
-# Install OpenCV & runtime dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
+COPY backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY backend/ ./
+COPY frontend/ /app/frontend/
 
 RUN mkdir -p /data/evidence
 
-EXPOSE 10000
+EXPOSE 7860
 
-CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-10000} --workers 1 --threads 8 --timeout 120 server:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:7860", "--workers", "1", "--threads", "8", "--timeout", "120", "server:app"]

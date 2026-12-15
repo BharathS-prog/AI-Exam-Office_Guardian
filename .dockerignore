@@ -1,0 +1,15 @@
+.git
+.venv
+venv
+**/__pycache__
+**/*.py[cod]
+**/.venv
+**/venv
+**/.env
+**/*.env.local
+backend/exam_guardian.db*
+backend/evidence/*.jpg
+backend/evidence/**/*.jpg
+backend/datasets
+backend/runs
+frontend/node_modules

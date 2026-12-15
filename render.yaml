@@ -2,6 +2,7 @@ services:
   - type: web
     name: ai-exam-office-guardian
     runtime: docker
+    dockerfilePath: ./backend/Dockerfile
     plan: standard
     autoDeploy: true
     healthCheckPath: /health

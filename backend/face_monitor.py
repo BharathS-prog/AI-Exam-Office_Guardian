@@ -15,7 +15,9 @@ from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
-VENV_PYTHON = BASE_DIR / "venv" / "Scripts" / "python.exe"
+VENV_PYTHON = BASE_DIR / ".venv" / "Scripts" / "python.exe"
+if not VENV_PYTHON.is_file():
+    VENV_PYTHON = BASE_DIR / "venv" / "Scripts" / "python.exe"
 
 # Auto-relaunch inside virtual environment if packages are missing in current python
 if VENV_PYTHON.is_file() and sys.executable.lower() != str(VENV_PYTHON).lower():

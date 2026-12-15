@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="api-base-url" content="{{ api_base_url }}">
   <title>Faculty &amp; User Management | AI Exam Guardian</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -105,20 +106,21 @@
   </div>
 </div>
 
+<script src="/static/js/api.js"></script>
 <script>
   window.onload = fetchUsers;
 
   async function guardianLogout() {
-    try { await fetch('/api/logout', { method: 'POST' }); } finally {
+    try { await apiFetch('/api/logout', { method: 'POST' }); } finally {
       localStorage.removeItem('current_student_id');
       localStorage.removeItem('current_student_name');
-      window.location.href = '/login';
+      window.location.href = apiUrl('/login');
     }
   }
 
   async function fetchUsers() {
     try {
-      const res = await fetch('/api/users');
+      const res = await apiFetch('/api/users');
       const users = await res.json();
       const tbody = document.getElementById('user-table-body');
       tbody.innerHTML = '';
@@ -159,7 +161,7 @@
       password: document.getElementById('new_pwd').value
     };
 
-    const res = await fetch('/api/add_user', {
+    const res = await apiFetch('/api/add_user', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload)
@@ -175,7 +177,7 @@
 
   async function deleteUser(uid) {
     if (!confirm(`Confirm deletion of user ${uid}?`)) return;
-    const res = await fetch(`/api/delete_user/${encodeURIComponent(uid)}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/delete_user/${encodeURIComponent(uid)}`, { method: 'DELETE' });
     const data = await res.json();
     if (data.success) {
       fetchUsers();

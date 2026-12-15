@@ -4,6 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="api-base-url" content="{{ api_base_url }}">
   <title>AI Exam &amp; Office Guardian | Enterprise Monitoring Dashboard</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1038,16 +1039,17 @@
   <div class="toast-container" id="toastContainer" aria-live="polite"></div>
 
   <!-- Socket.IO Real-Time Client & Controller JavaScript -->
+  <script src="/static/js/api.js"></script>
   <script>
     async function guardianLogout() {
-      try { await fetch('/api/logout', { method: 'POST' }); } finally {
+      try { await apiFetch('/api/logout', { method: 'POST' }); } finally {
         localStorage.removeItem('current_student_id');
         localStorage.removeItem('current_student_name');
-        window.location.href = '/login';
+        window.location.href = apiUrl('/login');
       }
     }
   </script>
-  <script src="/socket.io/socket.io.js"></script>
+  <script src="{{ api_base_url }}/socket.io/socket.io.js"></script>
   <script src="/static/js/dashboard.js"></script>
 </body>
 
