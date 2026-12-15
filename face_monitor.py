@@ -119,7 +119,7 @@ TARGET_CLASSES = [PERSON_CLASS, PHONE_CLASS, MOUSE_CLASS, REMOTE_CLASS, KEYBOARD
 # Detection & Verification Thresholds
 PERSON_CONFIDENCE = 0.35
 PHONE_CONFIDENCE = 0.28
-INFERENCE_SIZE = 480
+INFERENCE_SIZE = 416
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 
@@ -666,6 +666,20 @@ class GuardianMonitor:
                 logger.warning("Could not load classifier model: %s", exc)
 
         self.inference_ready = True
+        frame_counter = 0
+        cached_skeleton_people = []
+
+        # Startup Model Warmup (eliminates cold-start spike on first frame)
+        try:
+            dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+            det_model(dummy, imgsz=INFERENCE_SIZE, conf=0.25, classes=TARGET_CLASSES, verbose=False)
+            if pose_model is not None:
+                pose_model(dummy, imgsz=320, conf=0.35, verbose=False)
+            if classifier_model is not None:
+                classifier_model(dummy[0:64, 0:64], verbose=False)
+            logger.info("AI models warmed up cleanly.")
+        except Exception:
+            pass
 
         while self.running:
             if self.simulating:
@@ -697,28 +711,33 @@ class GuardianMonitor:
 
             try:
                 # -----------------------------------------------------------
-                # 1. Person Skeletons & Action Recognition (YOLO-Pose)
+                # 1. Person Skeletons & Action Recognition (YOLO-Pose every 2nd frame)
                 # -----------------------------------------------------------
+                frame_counter += 1
                 skeleton_people = []
                 if pose_model is not None:
-                    pose_res = pose_model(frame, imgsz=320, conf=0.35, verbose=False)[0]
-                    if pose_res.boxes is not None and len(pose_res.boxes) > 0:
-                        for idx, (b, kp) in enumerate(zip(pose_res.boxes, pose_res.keypoints)):
-                            coords = [int(v) for v in b.xyxy[0].tolist()]
-                            x1 = max(0, min(coords[0], frame_w - 1))
-                            y1 = max(0, min(coords[1], frame_h - 1))
-                            x2 = max(0, min(coords[2], frame_w - 1))
-                            y2 = max(0, min(coords[3], frame_h - 1))
-                            conf = float(b.conf[0])
-                            k_data = kp.data[0].cpu().numpy()
-                            gaze, actions = self.analyze_person_skeleton(k_data, frame_w, frame_h)
-                            skeleton_people.append({
-                                "box": (x1, y1, x2, y2),
-                                "conf": conf,
-                                "gaze": gaze,
-                                "actions": actions,
-                                "k_data": k_data
-                            })
+                    if frame_counter % 2 == 1 or not cached_skeleton_people:
+                        pose_res = pose_model(frame, imgsz=320, conf=0.35, verbose=False)[0]
+                        if pose_res.boxes is not None and len(pose_res.boxes) > 0:
+                            for idx, (b, kp) in enumerate(zip(pose_res.boxes, pose_res.keypoints)):
+                                coords = [int(v) for v in b.xyxy[0].tolist()]
+                                x1 = max(0, min(coords[0], frame_w - 1))
+                                y1 = max(0, min(coords[1], frame_h - 1))
+                                x2 = max(0, min(coords[2], frame_w - 1))
+                                y2 = max(0, min(coords[3], frame_h - 1))
+                                conf = float(b.conf[0])
+                                k_data = kp.data[0].cpu().numpy()
+                                gaze, actions = self.analyze_person_skeleton(k_data, frame_w, frame_h)
+                                skeleton_people.append({
+                                    "box": (x1, y1, x2, y2),
+                                    "conf": conf,
+                                    "gaze": gaze,
+                                    "actions": actions,
+                                    "k_data": k_data
+                                })
+                        cached_skeleton_people = skeleton_people
+                    else:
+                        skeleton_people = cached_skeleton_people
 
                 # Sort skeletons so primary candidate (center, largest) is first
                 if skeleton_people:

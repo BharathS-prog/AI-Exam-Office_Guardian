@@ -111,7 +111,7 @@ function playAlertTone() {
     gain.connect(ctx.destination);
     osc.start();
     osc.stop(ctx.currentTime + 0.4);
-  } catch (e) {}
+  } catch (e) { }
 }
 
 // ---------------------------------------------------------------------------
@@ -438,7 +438,7 @@ function handleSessionChange(newSession) {
       url.searchParams.set('session', App.currentSession);
     }
     window.history.replaceState({}, '', url);
-  } catch (e) {}
+  } catch (e) { }
 
   // Sync select elements
   const sel = $('sessionSelect');
@@ -473,6 +473,7 @@ async function fetchDashboardData(forceRefreshAll = false) {
 
   const sid = encodeURIComponent(App.currentSession);
 
+  const t0 = performance.now();
   try {
     const [healthRes, stateRes, statsRes] = await Promise.all([
       fetch('/health', { cache: 'no-store' }),
@@ -487,7 +488,9 @@ async function fetchDashboardData(forceRefreshAll = false) {
     const health = await healthRes.json();
     const state = await stateRes.json();
     const stats = await statsRes.json();
+    App.backendLatencyMs = Math.round(performance.now() - t0);
 
+    const tRender = performance.now();
     setServerStatus(true);
     App.liveState = state;
     App.stats = stats;
@@ -495,6 +498,7 @@ async function fetchDashboardData(forceRefreshAll = false) {
     renderMetrics(stats, state, health);
     renderLivePeople(state);
     updateSystemHealthWidgets(health, state);
+    App.dashboardLatencyMs = Math.round(performance.now() - tRender);
 
     // Refresh violations for overview and review events tabs
     if (forceRefreshAll || App.activeTab === 'events' || App.activeTab === 'overview' || App.activeTab === 'analytics') {
@@ -571,7 +575,7 @@ async function populateCameraDevices() {
       sel.appendChild(opt);
     });
     if (prev) sel.value = prev;
-  } catch (e) {}
+  } catch (e) { }
 }
 
 function switchBrowserCamera(val) {
@@ -593,7 +597,7 @@ function _attachStreamToVideo(stream) {
     if (v) {
       v.srcObject = stream;
       v.style.display = 'block';
-      v.play().catch(() => {});
+      v.play().catch(() => { });
     }
   });
   ['overviewOverlayCanvas', 'liveOverlayCanvas'].forEach(cId => {
@@ -780,7 +784,7 @@ async function stopCameraMonitoring(silent = false) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_id: sid })
     });
-  } catch (e) {}
+  } catch (e) { }
 
   if (!silent) showToast('Camera monitoring stopped.', 'info');
   fetchDashboardData(true);
@@ -1393,7 +1397,7 @@ function updateSystemHealthWidgets(health, state) {
   }
 
   if ($('shDbStatus')) {
-    $('shDbStatus').textContent = db.connected ? 'Connected (SQLite)' : 'Error';
+    $('shDbStatus').textContent = db.connected ? `Connected (SQLite${db.wal_mode ? ' WAL' : ''})` : 'Error';
     $('shDbStatus').style.color = db.connected ? 'var(--success)' : 'var(--danger)';
   }
   if ($('shTotalViolations')) $('shTotalViolations').textContent = db.total_violations ?? '—';
@@ -1433,6 +1437,24 @@ function updateSystemHealthWidgets(health, state) {
     $('shDiskDetail').textContent = sys.disk_total_gb != null ? `${sys.disk_used_percent}% used of ${sys.disk_total_gb} GB total` : 'Disk telemetry';
   }
 
+  if ($('shApiLatency')) {
+    const bLat = App.backendLatencyMs ?? '—';
+    const dLat = App.dashboardLatencyMs ?? '—';
+    const wsTag = App.socketConnected ? 'WS Live' : 'HTTP Poll';
+    $('shApiLatency').textContent = `${bLat} ms / ${dLat} ms`;
+    if ($('shApiLatencyDetail')) {
+      $('shApiLatencyDetail').textContent = `Backend: ${bLat} ms • UI Render: ${dLat} ms (${wsTag})`;
+    }
+  }
+
+  if ($('shStartupStages')) {
+    const st = health.startup_stages || {};
+    $('shStartupStages').textContent = `DB: ${st.database || 'READY'} • WS: ${st.realtime_ws || 'READY'}`;
+    if ($('shStartupDetail')) {
+      $('shStartupDetail').textContent = `Deps: ${st.dependencies || 'READY'} • Models: ${st.models || 'ON_DEMAND'} • Server: ${st.server || 'RUNNING'}`;
+    }
+  }
+
   if ($('shServerTimestamp')) {
     $('shServerTimestamp').textContent = formatTime(cam.last_heartbeat || health.timestamp);
   }
@@ -1468,8 +1490,48 @@ function refreshActiveView() {
   }
 }
 
+function initSocketIO() {
+  if (typeof io === 'undefined') return;
+  try {
+    const socket = io({ transports: ['websocket', 'polling'] });
+    socket.on('connect', () => {
+      App.socketConnected = true;
+      if (App.pollTimer) {
+        clearInterval(App.pollTimer);
+        App.pollTimer = setInterval(() => fetchDashboardData(false), 8000);
+      }
+    });
+    socket.on('disconnect', () => {
+      App.socketConnected = false;
+      if (App.pollTimer) {
+        clearInterval(App.pollTimer);
+        App.pollTimer = setInterval(() => fetchDashboardData(false), App.pollIntervalMs);
+      }
+    });
+    socket.on('state_update', (state) => {
+      if (!state || !state.session_id) return;
+      if (App.currentSession !== 'ALL' && state.session_id !== App.currentSession) return;
+      const t0 = performance.now();
+      App.liveState = state;
+      renderLivePeople(state);
+      if ($('metricPeopleCount')) $('metricPeopleCount').textContent = state.people_count ?? 0;
+      if ($('metricLastUpdate') && state.timestamp) $('metricLastUpdate').textContent = formatTime(state.timestamp);
+      App.dashboardLatencyMs = Math.round(performance.now() - t0);
+    });
+    socket.on('violation_event', (ev) => {
+      if (!ev || !ev.session_id) return;
+      if (App.currentSession !== 'ALL' && ev.session_id !== App.currentSession) return;
+      fetchViolations();
+      fetchDashboardData(false);
+    });
+  } catch (e) {
+    console.debug('SocketIO init skipped:', e);
+  }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   initNavigation();
+  initSocketIO();
   loadSessionsList();
 
   // Session selector change

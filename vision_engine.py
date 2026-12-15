@@ -51,7 +51,10 @@ class VisionEngine:
 
         # Per-session temporal tracking: { session_id: { user_id: state_dict } }
         self.session_person_states = {}
+        self._session_pose_cache = {}
+        self._session_frame_counters = {}
         self._skeleton_helper = GuardianMonitor.__new__(GuardianMonitor)
+        self.device = "cpu"
 
         self.models_status = {
             "detector": {"name": os.path.basename(DETECTOR_MODEL_PATH), "loaded": False},
@@ -69,14 +72,15 @@ class VisionEngine:
                 from ultralytics import YOLO
                 import torch
                 try:
+                    self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
                     torch.set_num_threads(int(os.environ.get("TORCH_THREADS", "4")))
                 except Exception:
-                    pass
+                    self.device = "cpu"
 
                 if os.path.isfile(DETECTOR_MODEL_PATH):
                     self.det_model = YOLO(DETECTOR_MODEL_PATH)
                     self.models_status["detector"]["loaded"] = True
-                    logger.info("Loaded detector model: %s", DETECTOR_MODEL_PATH)
+                    logger.info("Loaded detector model: %s (%s)", DETECTOR_MODEL_PATH, self.device)
                 else:
                     raise FileNotFoundError(f"Detector weights missing: {DETECTOR_MODEL_PATH}")
 
@@ -90,6 +94,14 @@ class VisionEngine:
                     self.models_status["classifier"]["loaded"] = True
                     logger.info("Loaded classifier model: %s", CLASSIFIER_MODEL_PATH)
 
+                # Warmup pass so first live stream frame has zero cold-start spike
+                dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+                self.det_model(dummy, imgsz=INFERENCE_SIZE, conf=0.25, classes=TARGET_CLASSES, verbose=False)
+                if self.pose_model is not None:
+                    self.pose_model(dummy, imgsz=320, conf=0.35, verbose=False)
+                if self.classifier_model is not None:
+                    self.classifier_model(dummy[0:64, 0:64], verbose=False)
+
                 self._loaded = True
                 self._load_error = None
                 return True
@@ -102,6 +114,8 @@ class VisionEngine:
         sid = str(session_id or "DEMO_SESSION").strip().upper()
         with self._infer_lock:
             self.session_person_states.pop(sid, None)
+            self._session_pose_cache.pop(sid, None)
+            self._session_frame_counters.pop(sid, None)
 
     def process_frame(self, frame_bgr, session_id="DEMO_SESSION", session_config=None):
         """
@@ -139,27 +153,33 @@ class VisionEngine:
         t0 = time.monotonic()
 
         with self._infer_lock:
-            # 1. Pose estimation
+            # 1. Pose estimation (every 2nd frame per session for 2x CPU throughput)
+            cnt = self._session_frame_counters.get(sid, 0) + 1
+            self._session_frame_counters[sid] = cnt
             skeleton_people = []
             if self.pose_model is not None:
-                pose_res = self.pose_model(frame_bgr, imgsz=320, conf=0.35, verbose=False)[0]
-                if pose_res.boxes is not None and len(pose_res.boxes) > 0:
-                    for b, kp in zip(pose_res.boxes, pose_res.keypoints):
-                        coords = [int(v) for v in b.xyxy[0].tolist()]
-                        x1 = max(0, min(coords[0], frame_w - 1))
-                        y1 = max(0, min(coords[1], frame_h - 1))
-                        x2 = max(0, min(coords[2], frame_w - 1))
-                        y2 = max(0, min(coords[3], frame_h - 1))
-                        conf = float(b.conf[0])
-                        k_data = kp.data[0].cpu().numpy()
-                        gaze, actions = self._skeleton_helper.analyze_person_skeleton(k_data, frame_w, frame_h)
-                        skeleton_people.append({
-                            "box": (x1, y1, x2, y2),
-                            "conf": conf,
-                            "gaze": gaze,
-                            "actions": actions,
-                            "k_data": k_data,
-                        })
+                if cnt % 2 == 1 or sid not in self._session_pose_cache:
+                    pose_res = self.pose_model(frame_bgr, imgsz=320, conf=0.35, verbose=False)[0]
+                    if pose_res.boxes is not None and len(pose_res.boxes) > 0:
+                        for b, kp in zip(pose_res.boxes, pose_res.keypoints):
+                            coords = [int(v) for v in b.xyxy[0].tolist()]
+                            x1 = max(0, min(coords[0], frame_w - 1))
+                            y1 = max(0, min(coords[1], frame_h - 1))
+                            x2 = max(0, min(coords[2], frame_w - 1))
+                            y2 = max(0, min(coords[3], frame_h - 1))
+                            conf = float(b.conf[0])
+                            k_data = kp.data[0].cpu().numpy()
+                            gaze, actions = self._skeleton_helper.analyze_person_skeleton(k_data, frame_w, frame_h)
+                            skeleton_people.append({
+                                "box": (x1, y1, x2, y2),
+                                "conf": conf,
+                                "gaze": gaze,
+                                "actions": actions,
+                                "k_data": k_data,
+                            })
+                    self._session_pose_cache[sid] = skeleton_people
+                else:
+                    skeleton_people = list(self._session_pose_cache[sid])
 
             if skeleton_people:
                 def sk_rank(item):

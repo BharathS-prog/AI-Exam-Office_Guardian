@@ -48,6 +48,20 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # 12 MB max request body
 app.config["SECRET_KEY"] = os.environ.get("GUARDIAN_SECRET_KEY", "guardian-dev-secret-change-in-prod")
 
+try:
+    from flask_socketio import SocketIO
+    socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading", logger=False, engineio_logger=False)
+except ImportError:
+    socketio = None
+
+STARTUP_STAGES = {
+    "dependencies": "READY",
+    "database": "PENDING",
+    "models": "ON_DEMAND",
+    "realtime_ws": "READY" if socketio is not None else "HTTP_POLLING",
+    "server": "INITIALIZING"
+}
+
 _RATE_LIMIT_LOCK = threading.Lock()
 _RATE_LIMIT_BUCKETS = {}
 
@@ -305,8 +319,14 @@ def get_session_config(session_type):
 # Database Utilities & Migration
 # ---------------------------------------------------------------------------
 def get_db():
-    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+    except Exception:
+        pass
     return conn
 
 def init_db():
@@ -542,8 +562,10 @@ def health():
             "connected": db_ok,
             "path": str(DB_PATH.name),
             "size_kb": db_size_kb,
+            "wal_mode": True,
             "total_violations": violation_count
         },
+        "startup_stages": STARTUP_STAGES,
         "evidence_dir_accessible": EVIDENCE_DIR.exists(),
         "evidence_storage": {
             "accessible": EVIDENCE_DIR.exists(),
@@ -645,6 +667,11 @@ def update_state():
         "status": "ACTIVE" if people else "NO_PERSON_DETECTED",
         "received_at": now_iso
     }
+    if socketio is not None:
+        try:
+            socketio.emit("state_update", live_sessions[session_id])
+        except Exception:
+            pass
     return jsonify({"ok": True, "session_id": session_id})
 
 
@@ -760,10 +787,19 @@ def process_browser_frame():
                         (session_id, user_id, violation_type, score, status, timestamp, evidence_path)
                         VALUES (?, ?, ?, ?, 'PENDING', ?, ?)
                     """, (session_id, ev["user_id"], ev["violation_type"], ev["score"], now_iso, ev_path))
-                    saved_events.append({"id": cur.lastrowid, **ev, "evidence_path": ev_path})
+                    saved_events.append({"id": cur.lastrowid, **ev, "evidence_path": ev_path, "evidence_url": f"/api/evidence/{fname}", "session_id": session_id, "timestamp": now_iso, "status": "PENDING"})
                 conn.commit()
         except Exception as exc:
             logger.exception("Failed to save browser stream event: %s", exc)
+
+    STARTUP_STAGES["models"] = "LOADED"
+    if socketio is not None:
+        try:
+            socketio.emit("state_update", live_sessions[session_id])
+            for sev in saved_events:
+                socketio.emit("violation_event", sev)
+        except Exception:
+            pass
 
     return jsonify({
         "ok": True,
@@ -857,8 +893,7 @@ def add_violation():
         logger.info("Recorded violation #%d [%s] for %s in %s (score=%d)",
                     new_id, violation_type, user_id, session_id, score)
 
-        return jsonify({
-            "ok": True,
+        event_obj = {
             "id": new_id,
             "session_id": session_id,
             "user_id": user_id,
@@ -866,7 +901,18 @@ def add_violation():
             "score": score,
             "status": "PENDING",
             "timestamp": timestamp,
-            "evidence_path": evidence_path
+            "evidence_path": evidence_path,
+            "evidence_url": f"/api/evidence/{Path(evidence_path).name}" if evidence_path else None
+        }
+        if socketio is not None:
+            try:
+                socketio.emit("violation_event", event_obj)
+            except Exception:
+                pass
+
+        return jsonify({
+            "ok": True,
+            **event_obj
         }), 201
 
     except Exception as exc:
@@ -1723,6 +1769,7 @@ def get_detected_devices():
 
 # Initialize DB tables/schema on WSGI module load
 init_db()
+STARTUP_STAGES["database"] = "READY"
 
 # ---------------------------------------------------------------------------
 # Application Initialization & Entry Point
@@ -1731,6 +1778,7 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     host = os.environ.get("HOST", "127.0.0.1")
     threads = int(os.environ.get("THREADS", 16))
+    STARTUP_STAGES["server"] = "RUNNING"
 
     logger.info("==================================================")
     logger.info("   🛡️  AI EXAM & OFFICE GUARDIAN SERVER STARTED")
@@ -1746,15 +1794,19 @@ if __name__ == "__main__":
         default_sid = os.environ.get("GUARDIAN_SESSION", "DEMO_SESSION")
         camera_manager.start(session_id=default_sid)
 
-    use_waitress = os.environ.get("USE_WAITRESS", "1") != "0"
-    if use_waitress:
-        try:
-            import waitress
-            logger.info("Serving with Production WSGI Server: Waitress (%d worker threads)", threads)
-            waitress.serve(app, host=host, port=port, threads=threads)
-        except ImportError:
-            logger.warning("Waitress package not installed; falling back to Flask development server.")
-            app.run(host=host, port=port, debug=False, threaded=True)
+    if socketio is not None and os.environ.get("USE_SOCKETIO", "1") != "0":
+        logger.info("Serving with Flask-SocketIO Real-Time WebSocket Engine")
+        socketio.run(app, host=host, port=port, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)
     else:
-        app.run(host=host, port=port, debug=False, threaded=True)
+        use_waitress = os.environ.get("USE_WAITRESS", "1") != "0"
+        if use_waitress:
+            try:
+                import waitress
+                logger.info("Serving with Production WSGI Server: Waitress (%d worker threads)", threads)
+                waitress.serve(app, host=host, port=port, threads=threads)
+            except ImportError:
+                logger.warning("Waitress package not installed; falling back to Flask development server.")
+                app.run(host=host, port=port, debug=False, threaded=True)
+        else:
+            app.run(host=host, port=port, debug=False, threaded=True)
 
