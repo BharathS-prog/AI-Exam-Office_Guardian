@@ -1,4 +1,5 @@
-from auth import register_student
-print("Registering Shiva...")
-register_student("001", "Shiva", "1234")
-print("Done! You can now login with ID: 001 and Password: 1234")
+"""Legacy account seeding has been removed.
+
+Create the initial Faculty account with GUARDIAN_ADMIN_USER_ID and
+GUARDIAN_ADMIN_PASSWORD, or enroll accounts through the authenticated admin UI.
+"""

@@ -1,11 +1,27 @@
 import hashlib
+import hmac
+import re
 from sqlalchemy.orm import sessionmaker
 from models import User, engine # Ensure this says User
+from werkzeug.security import check_password_hash, generate_password_hash
 
 Session = sessionmaker(bind=engine)
 
+
 def hash_password(password):
-    return hashlib.sha256(str(password).encode()).hexdigest()
+    return generate_password_hash(str(password), method="pbkdf2:sha256")
+
+
+def verify_password(stored_password, password):
+    stored_password = str(stored_password or "")
+    password = str(password or "")
+    if re.fullmatch(r"[0-9a-fA-F]{64}", stored_password):
+        return hmac.compare_digest(hashlib.sha256(password.encode()).hexdigest(), stored_password.lower()), True
+    try:
+        return check_password_hash(stored_password, password), False
+    except (TypeError, ValueError):
+        return False, False
+
 
 def register_student(user_id, name, password):
     session = Session()
@@ -22,11 +38,18 @@ def register_student(user_id, name, password):
 
 def login_student(user_id, password):
     session = Session()
-    user = session.query(User).filter_by(user_id=user_id, password=hash_password(password)).first()
+    user = session.query(User).filter_by(user_id=user_id).first()
     if not user:
         session.close()
         return {"success": False, "message": "Invalid Credentials"}
-    
+
+    password_matches, legacy = verify_password(user.password, password)
+    if not password_matches:
+        session.close()
+        return {"success": False, "message": "Invalid Credentials"}
+    if legacy:
+        user.password = hash_password(password)
+        session.commit()
     res = {"success": True, "name": user.name, "student_id": user.user_id}
     session.close()
     return res

@@ -383,6 +383,7 @@ class GuardianMonitor:
                  managed=False):
         self.session_id = str(session_id).strip().upper() or "DEMO_SESSION"
         self.server_url = server_url.rstrip("/")
+        self.api_token = os.environ.get("GUARDIAN_API_TOKEN", "")
         self.camera_index = camera_index
         self.model_path = model_path
         self.pose_model_path = POSE_MODEL_PATH
@@ -449,6 +450,8 @@ class GuardianMonitor:
 
     def _network_worker_loop(self):
         session = requests.Session()
+        if self.api_token:
+            session.headers["Authorization"] = f"Bearer {self.api_token}"
         while not self.stop_network_worker.is_set() or not self.network_queue.empty():
             try:
                 path, payload = self.network_queue.get(timeout=0.2)
@@ -523,7 +526,8 @@ class GuardianMonitor:
         """Fetches active session rules & thresholds from backend (Phase 6)."""
         try:
             resp = requests.get(
-                f"{self.server_url}/api/sessions/{self.session_id}",
+                f"{self.server_url}/api/monitor/sessions/{self.session_id}/config",
+                headers={"Authorization": f"Bearer {self.api_token}"} if self.api_token else {},
                 timeout=1.2
             )
             if resp.status_code == 200:

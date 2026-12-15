@@ -16,5 +16,7 @@ services:
         value: "0"
       - key: GUARDIAN_SECRET_KEY
         generateValue: true
+      - key: GUARDIAN_API_TOKEN
+        generateValue: true
       - key: TORCH_THREADS
         value: "2"

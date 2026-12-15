@@ -184,6 +184,7 @@
               <path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07" />
             </svg>
           </button>
+          <button class="btn btn-secondary btn-sm" onclick="guardianLogout()">Sign Out</button>
         </div>
       </header>
 
@@ -1037,6 +1038,15 @@
   <div class="toast-container" id="toastContainer" aria-live="polite"></div>
 
   <!-- Socket.IO Real-Time Client & Controller JavaScript -->
+  <script>
+    async function guardianLogout() {
+      try { await fetch('/api/logout', { method: 'POST' }); } finally {
+        localStorage.removeItem('current_student_id');
+        localStorage.removeItem('current_student_name');
+        window.location.href = '/login';
+      }
+    }
+  </script>
   <script src="/socket.io/socket.io.js"></script>
   <script src="/static/js/dashboard.js"></script>
 </body>

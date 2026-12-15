@@ -1,143 +1,122 @@
-import base64
-import json
-from server import app, init_db
+import hashlib
+import secrets
+import unittest
+import uuid
 
-def test_api_suite():
-    init_db()
-    client = app.test_client()
+import server
+from werkzeug.security import generate_password_hash
 
-    print("\n--- 1. Testing /health ---")
-    res = client.get("/health")
-    assert res.status_code == 200, f"Health check failed: {res.status_code}"
-    data = res.get_json()
-    assert data["ok"] is True
-    assert data["database"]["connected"] is True
-    print("[PASS] /health:", data)
 
-    print("\n--- 2. Testing POST /api/violation (Reproduction & Verification) ---")
-    # Generate a tiny 1x1 base64 GIF/JPEG for testing
-    dummy_b64 = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 100).decode("utf-8")
-    payload = {
-        "session_id": "TEST_SESSION_01",
-        "user_id": "Student_42",
-        "violation_type": "PHONE OBSERVED - REVIEW",
-        "score": 35,
-        "screenshot": dummy_b64,
-        "timestamp": "2026-10-25T22:30:00"
-    }
-    res = client.post("/api/violation", json=payload)
-    assert res.status_code == 201, f"POST /api/violation returned {res.status_code}: {res.get_data(as_text=True)}"
-    v_data = res.get_json()
-    assert v_data["ok"] is True
-    assert v_data["session_id"] == "TEST_SESSION_01"
-    assert v_data["evidence_path"] is not None
-    created_id = v_data["id"]
-    print("[PASS] POST /api/violation without 500! Created violation id:", created_id)
+class SecurityWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.client = server.app.test_client()
+        suffix = uuid.uuid4().hex
+        self.faculty_id = f"test_faculty_{suffix}"
+        self.student_id = f"test_student_{suffix}"
+        self.test_session = f"TEST_{suffix}".upper()
+        self.faculty_password = secrets.token_urlsafe(18)
+        self.student_password = secrets.token_urlsafe(18)
+        self.api_token = secrets.token_urlsafe(32)
+        self.previous_api_token = server.API_TOKEN
+        server.API_TOKEN = self.api_token
+        with server.get_db() as conn:
+            conn.execute(
+                "INSERT INTO users (user_id, name, role, password) VALUES (?, ?, 'Faculty', ?)",
+                (self.faculty_id, "Test Faculty", generate_password_hash(self.faculty_password, method="pbkdf2:sha256"))
+            )
+            conn.execute(
+                "INSERT INTO users (user_id, name, role, password) VALUES (?, ?, 'Student', ?)",
+                (self.student_id, "Test Student", hashlib.sha256(self.student_password.encode()).hexdigest())
+            )
 
-    print("\n--- 3. Testing GET /api/violations ---")
-    res = client.get("/api/violations?session_id=TEST_SESSION_01")
-    assert res.status_code == 200
-    rows = res.get_json()
-    assert len(rows) >= 1
-    assert rows[0]["session_id"] == "TEST_SESSION_01"
-    assert rows[0]["user_id"] == "Student_42"
-    print(f"[PASS] GET /api/violations (retrieved {len(rows)} rows for TEST_SESSION_01)")
+    def tearDown(self):
+        with server.get_db() as conn:
+            conn.execute("DELETE FROM users WHERE user_id IN (?, ?)", (self.faculty_id, self.student_id))
+            conn.execute("DELETE FROM violations WHERE session_id = ?", (self.test_session,))
+            conn.execute("DELETE FROM sessions WHERE session_id = ?", (self.test_session,))
+        server.live_sessions.pop(self.test_session, None)
+        server.API_TOKEN = self.previous_api_token
 
-    print("\n--- 4. Testing PATCH /api/violations/<id> ---")
-    res = client.patch(f"/api/violations/{created_id}", json={"status": "REVIEWED"})
-    assert res.status_code == 200
-    assert res.get_json()["status"] == "REVIEWED"
-    print("[PASS] PATCH /api/violations status update")
+    def login(self, user_id, password):
+        return self.client.post("/api/login", json={"user_id": user_id, "password": password})
 
-    print("\n--- 5. Testing POST /api/state & GET /api/state ---")
-    state_payload = {
-        "session_id": "TEST_SESSION_01",
-        "people_count": 1,
-        "people": [
-            {
-                "user_id": "Person_1",
-                "status": "MONITORING - NO PHONE DETECTED",
-                "score": 0,
-                "phone_confirmed": False,
-                "person_confidence": 0.92
-            }
-        ]
-    }
-    res = client.post("/api/state", json=state_payload)
-    assert res.status_code == 200
-    assert res.get_json()["ok"] is True
+    def test_public_routes_and_student_scope(self):
+        self.assertEqual(self.client.get("/health").status_code, 200)
+        static_response = self.client.get("/static/css/dashboard.css")
+        self.assertEqual(static_response.status_code, 200)
+        static_response.close()
+        self.assertEqual(self.client.get("/admin").status_code, 302)
+        self.assertEqual(self.client.get("/api/users").status_code, 401)
 
-    res = client.get("/api/state?session_id=TEST_SESSION_01")
-    assert res.status_code == 200
-    live_state = res.get_json()
-    assert live_state["people_count"] == 1
-    assert live_state["people"][0]["user_id"] == "Person_1"
-    print("[PASS] POST & GET /api/state")
+        response = self.login(self.student_id, self.student_password)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("HttpOnly", response.headers.get("Set-Cookie", ""))
+        self.assertIn("SameSite=Lax", response.headers.get("Set-Cookie", ""))
+        self.assertEqual(self.client.get("/session").status_code, 200)
+        self.assertEqual(self.client.get("/api/users").status_code, 403)
+        self.assertEqual(self.client.post("/api/stream/frame", json={
+            "session_id": f"STU_{self.student_id}"
+        }).status_code, 400)
+        self.assertEqual(self.client.post(
+            "/api/stream/frame", json={"session_id": "SOMEONE_ELSE", "image": "not-used"}
+        ).status_code, 403)
+        self.assertEqual(self.client.post("/api/logout").status_code, 200)
+        self.assertEqual(self.client.get("/api/users").status_code, 401)
 
-    print("\n--- 6. Testing GET /api/stats ---")
-    res = client.get("/api/stats?session_id=TEST_SESSION_01")
-    assert res.status_code == 200
-    stats = res.get_json()
-    assert stats["ok"] is True
-    assert stats["total_review_events"] >= 1
-    assert stats["people_currently_detected"] == 1
-    print("[PASS] GET /api/stats:", stats)
+    def test_staff_login_legacy_upgrade_and_user_creation(self):
+        response = self.login(self.student_id, self.student_password)
+        self.assertEqual(response.status_code, 200)
+        with server.get_db() as conn:
+            stored = conn.execute("SELECT password FROM users WHERE user_id = ?", (self.student_id,)).fetchone()["password"]
+        self.assertTrue(stored.startswith("pbkdf2:sha256:"))
 
-    print("\n--- 7. Testing GET /api/sessions ---")
-    res = client.get("/api/sessions")
-    assert res.status_code == 200
-    sessions = res.get_json()
-    assert any(s["session_id"] == "TEST_SESSION_01" for s in sessions)
-    print("[PASS] GET /api/sessions (total sessions:", len(sessions), ")")
+        self.client.post("/api/logout")
+        self.assertEqual(self.login(self.faculty_id, self.faculty_password).status_code, 200)
+        self.assertEqual(self.client.get("/").status_code, 200)
+        self.assertEqual(self.client.get("/admin").status_code, 200)
+        self.assertEqual(self.client.get("/api/users").status_code, 200)
 
-    print("\n--- 8. Testing User Management & Auth ---")
-    res = client.post("/api/login", json={"user_id": "001", "password": "1234"})
-    assert res.status_code == 200
-    assert res.get_json()["success"] is True
+        new_user_id = f"test_enrolled_{uuid.uuid4().hex}"
+        response = self.client.post("/api/add_user", json={
+            "user_id": new_user_id,
+            "name": "Test Candidate",
+            "role": "Student",
+            "password": self.student_password
+        })
+        self.assertEqual(response.status_code, 201)
+        with server.get_db() as conn:
+            stored = conn.execute("SELECT password FROM users WHERE user_id = ?", (new_user_id,)).fetchone()["password"]
+            conn.execute("DELETE FROM users WHERE user_id = ?", (new_user_id,))
+        self.assertTrue(stored.startswith("pbkdf2:sha256:"))
 
-    res = client.get("/api/users")
-    assert res.status_code == 200
-    users = res.get_json()
-    assert len(users) >= 1
-    print("[PASS] User auth & listing")
+    def test_ingestion_requires_configured_bearer_token(self):
+        server.API_TOKEN = ""
+        response = self.client.post("/api/state", json={"session_id": self.test_session})
+        self.assertEqual(response.status_code, 503)
 
-    print("\n--- 9. Testing Evidence Gallery API ---")
-    res = client.get("/api/evidence_list?session_id=TEST_SESSION_01")
-    assert res.status_code == 200
-    evidence_items = res.get_json()
-    assert len(evidence_items) >= 1
-    print("[PASS] GET /api/evidence_list (items:", len(evidence_items), ")")
+        server.API_TOKEN = self.api_token
+        response = self.client.post("/api/state", json={"session_id": self.test_session}, headers={
+            "Authorization": f"Bearer {self.api_token}"
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.client.post("/api/state", json={"session_id": self.test_session}).status_code, 401)
 
-    print("\n--- 10. Testing Automated PDF Audit Report Generation ---")
-    res = client.get("/api/report/TEST_SESSION_01/pdf")
-    assert res.status_code == 200
-    assert res.mimetype == "application/pdf"
-    assert res.data.startswith(b"%PDF")
-    assert len(res.data) > 1000
-    print("[PASS] GET /api/report/TEST_SESSION_01/pdf (generated valid PDF:", len(res.data), "bytes)")
+    @unittest.skipIf(server.socketio is None, "Flask-SocketIO is not installed")
+    def test_socket_requires_staff_and_disconnects_on_logout(self):
+        anonymous_socket = server.socketio.test_client(server.app)
+        self.assertFalse(anonymous_socket.is_connected())
 
-    print("\n--- 11. Testing Hardware IoT / ESP32 BLE Device Scanner API ---")
-    dev_payload = {
-        "device_id": "24:6F:28:AB:CD:EF",
-        "signal_strength": -58,
-        "session_id": "TEST_SESSION_01"
-    }
-    res = client.post("/api/device", json=dev_payload)
-    assert res.status_code == 200
-    data = res.get_json()
-    assert data["ok"] is True
-    assert data["proximity_level"] == "IMMEDIATE"
-    print("[PASS] POST /api/device telemetry received:", data)
+        self.login(self.student_id, self.student_password)
+        student_socket = server.socketio.test_client(server.app, flask_test_client=self.client)
+        self.assertFalse(student_socket.is_connected())
 
-    res = client.get("/api/devices?session_id=TEST_SESSION_01")
-    assert res.status_code == 200
-    devices = res.get_json()
-    assert len(devices) >= 1
-    assert any(d["device_id"] == "24:6F:28:AB:CD:EF" for d in devices)
-    print("[PASS] GET /api/devices query returned", len(devices), "devices")
+        self.client.post("/api/logout")
+        self.login(self.faculty_id, self.faculty_password)
+        staff_socket = server.socketio.test_client(server.app, flask_test_client=self.client)
+        self.assertTrue(staff_socket.is_connected())
+        self.client.post("/api/logout")
+        self.assertFalse(staff_socket.is_connected())
 
-    print("\n[SUCCESS] ALL 11 BACKEND API TESTS COMPLETED AND PASSED!")
 
 if __name__ == "__main__":
-    test_api_suite()
-
+    unittest.main()

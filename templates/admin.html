@@ -52,7 +52,10 @@
       <h2 style="font-size: 22px; font-weight: 800; color: var(--text-main);">Faculty &amp; User Registry</h2>
       <p style="color: var(--text-muted); font-size: 13px;">Manage student candidates, proctors, and authorized credentials.</p>
     </div>
-    <a href="/" class="btn btn-secondary btn-sm">&larr; Return to Dashboard</a>
+    <div style="display:flex; gap:8px;">
+      <a href="/" class="btn btn-secondary btn-sm">&larr; Return to Dashboard</a>
+      <button class="btn btn-secondary btn-sm" onclick="guardianLogout()">Sign Out</button>
+    </div>
   </div>
 
   <!-- Add User Form -->
@@ -104,6 +107,14 @@
 
 <script>
   window.onload = fetchUsers;
+
+  async function guardianLogout() {
+    try { await fetch('/api/logout', { method: 'POST' }); } finally {
+      localStorage.removeItem('current_student_id');
+      localStorage.removeItem('current_student_name');
+      window.location.href = '/login';
+    }
+  }
 
   async function fetchUsers() {
     try {

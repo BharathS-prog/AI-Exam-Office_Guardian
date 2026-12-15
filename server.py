@@ -2,6 +2,9 @@ import os
 import sys
 import time
 import json
+import hashlib
+import hmac
+import secrets
 import atexit
 import signal
 import base64
@@ -9,11 +12,13 @@ import logging
 import sqlite3
 import threading
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from flask import Flask, jsonify, render_template, request, send_from_directory, Response
+from flask import Flask, jsonify, render_template, request, send_from_directory, Response, session, redirect, url_for, has_request_context
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
 from report_generator import generate_session_pdf
 
 try:
@@ -46,11 +51,36 @@ app = Flask(
 )
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # 12 MB max request body
-app.config["SECRET_KEY"] = os.environ.get("GUARDIAN_SECRET_KEY", "guardian-dev-secret-change-in-prod")
+secret_key = os.environ.get("GUARDIAN_SECRET_KEY")
+if not secret_key:
+    secret_key = secrets.token_urlsafe(32)
+    logger.warning("GUARDIAN_SECRET_KEY is unset; using an ephemeral session secret. Sessions will not survive restarts.")
+app.config["SECRET_KEY"] = secret_key
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("GUARDIAN_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes", "on")
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
+API_TOKEN = os.environ.get("GUARDIAN_API_TOKEN", "")
+STAFF_SOCKET_ROOM = "guardian_staff"
+_SOCKET_LOCK = threading.Lock()
+ACTIVE_STAFF_SOCKETS = {}
+
+
+class HTTPSAwareSessionInterface(SecureCookieSessionInterface):
+    def get_cookie_secure(self, app):
+        return app.config["SESSION_COOKIE_SECURE"] or (
+            has_request_context() and request.is_secure
+        )
+
+
+app.session_interface = HTTPSAwareSessionInterface()
 
 try:
     from flask_socketio import SocketIO
-    socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading", logger=False, engineio_logger=False)
+    cors_origins = [origin.strip() for origin in os.environ.get("GUARDIAN_CORS_ORIGINS", "").split(",") if origin.strip()]
+    if "*" in cors_origins:
+        raise ValueError("GUARDIAN_CORS_ORIGINS must contain explicit origins, not '*'.")
+    socketio = SocketIO(app, cors_allowed_origins=cors_origins or None, async_mode="threading", logger=False, engineio_logger=False)
 except ImportError:
     socketio = None
 
@@ -85,6 +115,93 @@ def add_security_headers(response):
     response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     return response
+
+
+def _is_staff_role(role):
+    return str(role or "").strip().lower() in ("faculty", "employee")
+
+
+def _valid_api_token():
+    if not API_TOKEN:
+        return False, "GUARDIAN_API_TOKEN is not configured"
+    auth_header = request.headers.get("Authorization", "")
+    scheme, _, supplied = auth_header.partition(" ")
+    if scheme.lower() != "bearer" or not supplied:
+        return False, "Bearer token required"
+    return hmac.compare_digest(supplied.encode("utf-8"), API_TOKEN.encode("utf-8")), "Invalid bearer token"
+
+
+@app.before_request
+def enforce_access_control():
+    endpoint = request.endpoint
+    if endpoint in ("static", "health", "login_page", "login_api", "logout"):
+        return None
+
+    if endpoint in ("update_state", "add_violation", "record_device_scan", "get_monitor_session_config"):
+        valid, reason = _valid_api_token()
+        if valid:
+            return None
+        if not API_TOKEN:
+            return jsonify({"ok": False, "error": reason}), 503
+        return jsonify({"ok": False, "error": reason}), 401
+
+    user_role = session.get("role")
+    if endpoint == "session_page":
+        if user_role and str(user_role).lower() == "student":
+            return None
+        if user_role:
+            return jsonify({"ok": False, "error": "Student account required"}), 403
+    elif endpoint in ("process_browser_frame", "stop_browser_stream"):
+        if user_role:
+            if str(user_role).lower() == "student":
+                data = request.get_json(silent=True) or {}
+                requested_session = str(data.get("session_id") or "DEMO_SESSION").strip().upper()
+                expected_session = f"STU_{session.get('user_id', '')}".upper()
+                if requested_session != expected_session:
+                    return jsonify({"ok": False, "error": "Candidate session access denied"}), 403
+            return None
+    elif _is_staff_role(user_role):
+        return None
+
+    if endpoint in ("dashboard_page", "proctor_dashboard_page", "admin_page") and user_role:
+        return redirect(url_for("session_page"))
+    if endpoint in ("dashboard_page", "proctor_dashboard_page", "admin_page", "session_page"):
+        return redirect(url_for("login_page", next=request.full_path))
+    if user_role:
+        return jsonify({"ok": False, "error": "Staff account required"}), 403
+    return jsonify({"ok": False, "error": "Authentication required"}), 401
+
+
+if socketio is not None:
+    @socketio.on("connect")
+    def authorize_socket_connection(auth=None):
+        if not _is_staff_role(session.get("role")):
+            return False
+        from flask_socketio import join_room
+        join_room(STAFF_SOCKET_ROOM)
+        with _SOCKET_LOCK:
+            ACTIVE_STAFF_SOCKETS.setdefault(session.get("user_id"), set()).add(request.sid)
+
+
+    @socketio.on("disconnect")
+    def remove_socket_connection():
+        with _SOCKET_LOCK:
+            for user_sids in ACTIVE_STAFF_SOCKETS.values():
+                user_sids.discard(request.sid)
+            for user_id in [uid for uid, sids in ACTIVE_STAFF_SOCKETS.items() if not sids]:
+                ACTIVE_STAFF_SOCKETS.pop(user_id, None)
+
+
+def _disconnect_user_sockets(user_id):
+    if socketio is None or not user_id:
+        return
+    with _SOCKET_LOCK:
+        socket_sids = list(ACTIVE_STAFF_SOCKETS.pop(user_id, set()))
+    for sid in socket_sids:
+        try:
+            socketio.server.disconnect(sid, namespace="/")
+        except Exception:
+            logger.debug("Unable to disconnect expired Socket.IO client")
 
 # In-memory live state registry per session ID
 # Format: { session_id: { "timestamp": iso, "people": [...], "people_count": int, "camera_active": bool, ... } }
@@ -441,17 +558,26 @@ def init_db():
             VALUES ('DEMO_SESSION', 'Default Demo Exam Session', 'EXAM', 60, 'ACTIVE', ?, ?, ?)
         """, (json.dumps(SESSION_TYPE_CONFIGS["EXAM"]["rules"]), datetime.now().isoformat(timespec="seconds"), datetime.now().isoformat(timespec="seconds")))
         
-        # Seed test user if empty
-        cur.execute("SELECT COUNT(*) FROM users")
-        if cur.fetchone()[0] == 0:
-            import hashlib
-            h1 = hashlib.sha256("1234".encode()).hexdigest()
-            h_admin = hashlib.sha256("admin123".encode()).hexdigest()
-            cur.execute("INSERT INTO users (user_id, name, role, password) VALUES (?, ?, ?, ?)",
-                        ("001", "Shiva", "Student", h1))
-            cur.execute("INSERT INTO users (user_id, name, role, password) VALUES (?, ?, ?, ?)",
-                        ("admin", "Faculty Administrator", "Faculty", h_admin))
-            logger.info("Default seed users created.")
+        # Remove only the two known legacy demo accounts if they still use
+        # their exact weak default password digests.
+        cur.execute(
+            "DELETE FROM users WHERE (user_id = ? AND password = ?) OR (user_id = ? AND password = ?)",
+            (
+                "001", hashlib.sha256(b"1234").hexdigest(),
+                "admin", hashlib.sha256(b"admin123").hexdigest()
+            )
+        )
+
+        admin_user_id = os.environ.get("GUARDIAN_ADMIN_USER_ID", "").strip()
+        admin_password = os.environ.get("GUARDIAN_ADMIN_PASSWORD", "")
+        if admin_user_id and admin_password:
+            cur.execute("SELECT 1 FROM users WHERE user_id = ?", (admin_user_id,))
+            if not cur.fetchone():
+                admin_name = os.environ.get("GUARDIAN_ADMIN_NAME", "Guardian Administrator").strip() or "Guardian Administrator"
+                cur.execute(
+                    "INSERT INTO users (user_id, name, role, password) VALUES (?, ?, 'Faculty', ?)",
+                    (admin_user_id, admin_name, generate_password_hash(admin_password, method="pbkdf2:sha256"))
+                )
 
         conn.commit()
     logger.info("Database initialized successfully.")
@@ -481,7 +607,36 @@ def login_page():
 
 @app.get("/session")
 def session_page():
-    return render_template("session.html")
+    return render_template(
+        "session.html",
+        current_user_id=session.get("user_id"),
+        current_user_name=session.get("name")
+    )
+
+
+@app.get("/api/monitor/sessions/<session_id>/config")
+def get_monitor_session_config(session_id):
+    sid = str(session_id).strip().upper()
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT session_type, status, rules_json FROM sessions WHERE session_id = ?",
+            (sid,)
+        ).fetchone()
+    session_type = normalize_session_type(row["session_type"]) if row else "EXAM"
+    config = dict(get_session_config(session_type))
+    if row and row["rules_json"]:
+        try:
+            config["rules"] = json.loads(row["rules_json"])
+        except (TypeError, ValueError):
+            pass
+    return jsonify({
+        "ok": True,
+        "session_type": session_type,
+        "status": row["status"] if row else "ACTIVE",
+        "config": config,
+        "rules": config["rules"],
+        "thresholds": config["thresholds"]
+    })
 
 # ---------------------------------------------------------------------------
 # Health & Status API
@@ -669,7 +824,7 @@ def update_state():
     }
     if socketio is not None:
         try:
-            socketio.emit("state_update", live_sessions[session_id])
+            socketio.emit("state_update", live_sessions[session_id], to=STAFF_SOCKET_ROOM)
         except Exception:
             pass
     return jsonify({"ok": True, "session_id": session_id})
@@ -795,9 +950,9 @@ def process_browser_frame():
     STARTUP_STAGES["models"] = "LOADED"
     if socketio is not None:
         try:
-            socketio.emit("state_update", live_sessions[session_id])
+            socketio.emit("state_update", live_sessions[session_id], to=STAFF_SOCKET_ROOM)
             for sev in saved_events:
-                socketio.emit("violation_event", sev)
+                socketio.emit("violation_event", sev, to=STAFF_SOCKET_ROOM)
         except Exception:
             pass
 
@@ -906,7 +1061,7 @@ def add_violation():
         }
         if socketio is not None:
             try:
-                socketio.emit("violation_event", event_obj)
+                socketio.emit("violation_event", event_obj, to=STAFF_SOCKET_ROOM)
             except Exception:
                 pass
 
@@ -1556,13 +1711,16 @@ def add_user():
     user_id = str(data.get("user_id") or "").strip()
     name = str(data.get("name") or "").strip()
     role = str(data.get("role") or "Student").strip()
-    password = str(data.get("password") or "").strip()
+    password = data.get("password")
+    if not isinstance(password, str):
+        password = ""
 
     if not user_id or not name or not password:
         return jsonify({"success": False, "message": "User ID, Name, and Password are required."}), 400
 
-    import hashlib
-    hashed = hashlib.sha256(password.encode()).hexdigest()
+    if role not in ("Student", "Faculty", "Employee"):
+        return jsonify({"success": False, "message": "Role must be Student, Faculty, or Employee."}), 400
+    hashed = generate_password_hash(password, method="pbkdf2:sha256")
 
     try:
         with get_db() as conn:
@@ -1596,30 +1754,67 @@ def delete_user(uid):
 def login_api():
     data = request.get_json(silent=True) or {}
     user_id = str(data.get("user_id") or "").strip()
-    password = str(data.get("password") or "").strip()
+    password = data.get("password")
+    if not isinstance(password, str):
+        password = ""
 
     if not user_id or not password:
         return jsonify({"success": False, "message": "Missing credentials"}), 400
 
-    import hashlib
-    hashed = hashlib.sha256(password.encode()).hexdigest()
-
     try:
         with get_db() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT user_id, name, role FROM users WHERE user_id = ? AND password = ?", (user_id, hashed))
+            cur.execute("SELECT id, user_id, name, role, password FROM users WHERE user_id = ?", (user_id,))
             user = cur.fetchone()
-            if user:
-                return jsonify({
-                    "success": True,
-                    "student_id": user["user_id"],
-                    "name": user["name"],
-                    "role": user["role"]
-                })
-            else:
+            if not user:
                 return jsonify({"success": False, "message": "Invalid User ID or Password"}), 401
+
+            role_names = {"student": "Student", "faculty": "Faculty", "employee": "Employee"}
+            role = role_names.get(str(user["role"] or "Student").strip().lower())
+
+            stored_password = user["password"]
+            legacy_hash = len(stored_password) == 64 and all(c in "0123456789abcdef" for c in stored_password.lower())
+            if legacy_hash:
+                password_matches = hmac.compare_digest(hashlib.sha256(password.encode()).hexdigest(), stored_password.lower())
+            else:
+                try:
+                    password_matches = check_password_hash(stored_password, password)
+                except (TypeError, ValueError):
+                    password_matches = False
+
+            if not password_matches:
+                return jsonify({"success": False, "message": "Invalid User ID or Password"}), 401
+            if not role:
+                return jsonify({"success": False, "message": "Invalid User ID or Password"}), 401
+            if legacy_hash:
+                cur.execute(
+                    "UPDATE users SET password = ? WHERE id = ?",
+                    (generate_password_hash(password, method="pbkdf2:sha256"), user["id"])
+                )
+                conn.commit()
+
+            _disconnect_user_sockets(session.get("user_id"))
+            session.clear()
+            session["user_id"] = user["user_id"]
+            session["name"] = user["name"]
+            session["role"] = role
+            session.permanent = True
+            return jsonify({
+                "success": True,
+                "student_id": user["user_id"],
+                "name": user["name"],
+                "role": role
+            })
     except Exception as exc:
         return jsonify({"success": False, "message": str(exc)}), 500
+
+
+@app.post("/api/logout")
+def logout():
+    user_id = session.get("user_id")
+    _disconnect_user_sockets(user_id)
+    session.clear()
+    return jsonify({"ok": True})
 
 # ---------------------------------------------------------------------------
 # Reporting Endpoints

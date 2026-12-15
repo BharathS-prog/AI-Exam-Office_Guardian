@@ -48,7 +48,7 @@ By marrying high-speed edge computer vision (**Ultralytics YOLOv8n + ByteTrack**
 - **Idempotent Schema Migrations**: Automatically detects and migrates legacy SQLite tables without loss of historical records or evidence files.
 - **Safe Static Evidence Delivery**: Implements path-traversal protection and secure filename sanitization for all evidence screenshots.
 - **Concurrency Locking Prevention**: SQLite connections configured with write timeouts and thread safety for multi-user access.
-- **Faculty Management & Candidate Portal**: Built-in credential hashing (`SHA-256`), candidate enrollment, and online test portals.
+- **Faculty Management & Candidate Portal**: Server-side role-based sessions, PBKDF2-SHA256 password hashes, candidate enrollment, and online test portals.
 
 ### 4. Automated Incident & Audit PDF Reports (`report_generator.py`)
 - **One-Click Formal Audit Dossiers**: Generates publication-ready PDF reports via `GET /api/report/<session_id>/pdf` complete with:
@@ -133,6 +133,16 @@ pip install -r requirements.txt
 ```
 
 ### 3. One-Click System Launcher
+Before the first start, configure an initial Faculty account and a shared monitor/device token in the environment:
+
+```powershell
+$env:GUARDIAN_ADMIN_USER_ID="faculty-id"
+$env:GUARDIAN_ADMIN_PASSWORD="<choose-a-strong-password>"
+$env:GUARDIAN_API_TOKEN="<generate-a-long-random-token>"
+```
+
+The initial Faculty user is created only if that ID does not already exist. Configure the same `GUARDIAN_API_TOKEN` for `face_monitor.py` and the ESP32 firmware. Do not commit these values. Configure a persistent `GUARDIAN_SECRET_KEY` in production; an unset key is generated randomly at startup and invalidates browser sessions on restart.
+
 Run the automated system launcher:
 ```powershell
 python run_project.py
@@ -183,8 +193,8 @@ python face_monitor.py --session DEMO_SESSION --camera 0
 |---|---|---|---|
 | `GET` | `/health` | Application status, database probe, and session counts | `200` |
 | `GET` | `/api/state?session_id=<ID>` | Retrieves current live camera telemetry and tracked people | `200` |
-| `POST` | `/api/state` | Receives state payload from vision monitor | `200`, `400` |
-| `POST` | `/api/violation` | Records a review event and stores base64 screenshot evidence | `201`, `400`, `500` |
+| `POST` | `/api/state` | Receives state payload from vision monitor (bearer token required) | `200`, `400`, `401`, `503` |
+| `POST` | `/api/violation` | Records a review event and stores base64 screenshot evidence (bearer token required) | `201`, `400`, `401`, `503` |
 | `GET` | `/api/violations?session_id=<ID>` | Retrieves recent violations with filtering and evidence URLs | `200` |
 | `PATCH` | `/api/violations/<id>` | Updates review status (`PENDING`, `REVIEWED`, `DISMISSED`) | `200`, `400`, `404` |
 | `GET` | `/api/stats?session_id=<ID>` | Summary statistics, category breakdowns, and risk index | `200` |
@@ -192,10 +202,14 @@ python face_monitor.py --session DEMO_SESSION --camera 0
 | `GET` | `/api/evidence/<filename>` | Securely serves stored evidence JPEG images | `200`, `404` |
 | `GET` | `/api/evidence_list?session_id=<ID>` | Returns gallery metadata for all saved snapshots | `200` |
 | `GET` | `/api/users` | Lists enrolled student and faculty accounts | `200` |
-| `POST` | `/api/add_user` | Enrolls a new user with SHA-256 hashed password | `201`, `400`, `409` |
+| `POST` | `/api/add_user` | Enrolls a new user with PBKDF2-SHA256 password hash | `201`, `400`, `409` |
 | `DELETE`| `/api/delete_user/<uid>` | Deletes an enrolled user account | `200`, `404` |
-| `POST` | `/api/login` | Authenticates candidate credentials | `200`, `401` |
+| `POST` | `/api/login` | Authenticates Student, Faculty, or Employee credentials and starts a browser session | `200`, `401` |
+| `POST` | `/api/logout` | Ends the current browser session | `200` |
+| `POST` | `/api/device` | Receives ESP32 BLE telemetry (bearer token required) | `200`, `401`, `503` |
 | `POST` | `/api/submit_exam` | Records candidate assessment responses | `200`, `400` |
+
+Management/dashboard APIs and pages require a Faculty or Employee login. Candidate `/session` and browser-stream APIs require an authenticated browser session. `POST /api/state`, `POST /api/violation`, `POST /api/device`, and monitor session-config reads require `Authorization: Bearer <GUARDIAN_API_TOKEN>`; they fail closed when the token is unset. `GET /health`, login/logout, and static assets remain public.
 
 ---
 
@@ -207,13 +221,12 @@ Comprehensive automated test suites are included in the repository:
 ```powershell
 python test_backend.py
 ```
-- Validates database auto-migration.
-- Verifies resolution of the legacy `POST /api/violation` HTTP 500 error.
-- Asserts JSON schemas and status codes across all 9 API modules.
+- Verifies public-route access, Student/Staff authorization, legacy-hash upgrade, PBKDF2 enrollment, session logout, and fail-closed bearer-token ingestion.
 
 ### 2. End-to-End Live Network Test Suite
 ```powershell
-# (Run while server.py is running)
+# Configure GUARDIAN_ADMIN_USER_ID, GUARDIAN_ADMIN_PASSWORD, and
+# GUARDIAN_API_TOKEN; run while server.py is running.
 python verify_e2e.py
 ```
 - Asserts live HTTP delivery of HTML templates, CSS tokens, and JS controllers.
@@ -244,7 +257,10 @@ Important configuration settings are centralized at the top of `face_monitor.py`
 - **No Remote Video Cloud Upload**: Raw camera feeds are analyzed strictly on the local machine at the edge. Only lightweight telemetry states and low-resolution evidence snapshots of flagged moments are transmitted to the server.
 - **Evidence Storage Isolation**: Evidence screenshots are stored in `/evidence` using sanitized filenames (`secure_filename`). Direct filesystem paths are never exposed over public API endpoints.
 - **Human-in-the-Loop Safeguards**: Detections are explicitly titled as **Review Candidates**. Proctors can mark events as **Verified** or **Dismissed** through the dashboard interface.
-- **Credential Protection**: Passwords stored in `exam_guardian.db` are hashed using cryptographic `SHA-256`.
+- **Credential Protection**: Passwords are stored with Werkzeug PBKDF2-SHA256 hashes; legacy SHA-256 hashes are upgraded after successful login. Only the exact known legacy demo accounts with their unchanged default digests are removed at startup.
+- **Server-side authorization**: Faculty and Employee roles can access monitoring and management APIs; Student accounts are limited to the candidate page and authenticated browser-stream APIs. Socket.IO accepts authenticated staff only and sends live events to the staff room.
+- **Device/monitor authentication**: Sensor and monitor submissions require the configured bearer token. Same-origin Socket.IO is used by default; configure `GUARDIAN_CORS_ORIGINS` only for explicit trusted origins.
+- **Session security**: Set a persistent random `GUARDIAN_SECRET_KEY` for deployments. Cookies are HttpOnly and SameSite=Lax, and Secure for HTTPS requests or when `GUARDIAN_COOKIE_SECURE=1`.
 
 ---
 
