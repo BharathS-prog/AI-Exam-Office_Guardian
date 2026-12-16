@@ -36,7 +36,8 @@ class VisionEngine:
         self.device = "cpu"
 
         base_dir = Path(__file__).resolve().parent
-        detector_name = "yolov8s.pt" if (base_dir / "yolov8s.pt").is_file() else "yolov8n.pt"
+        # Prefer lightweight nano weights on cloud instances to stay within 512MB RAM
+        detector_name = "yolov8n.pt" if (base_dir / "yolov8n.pt").is_file() else "yolov8s.pt"
         self.models_status = {
             "detector": {"name": detector_name, "loaded": False},
             "pose": {"name": "yolov8n-pose.pt", "loaded": False},
@@ -50,7 +51,6 @@ class VisionEngine:
             if self._loaded:
                 return True
             try:
-                import numpy as np
                 from ultralytics import YOLO
                 import torch
                 import face_monitor as fm
@@ -61,16 +61,20 @@ class VisionEngine:
 
                 try:
                     self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
-                    torch.set_num_threads(int(os.environ.get("TORCH_THREADS", "4")))
+                    torch.set_num_threads(int(os.environ.get("TORCH_THREADS", "1")))
                 except Exception:
                     self.device = "cpu"
 
-                if os.path.isfile(fm.DETECTOR_MODEL_PATH):
-                    self.det_model = YOLO(fm.DETECTOR_MODEL_PATH)
+                base_dir = Path(__file__).resolve().parent
+                nano_path = base_dir / "yolov8n.pt"
+                det_path = str(nano_path) if nano_path.is_file() else fm.DETECTOR_MODEL_PATH
+
+                if os.path.isfile(det_path):
+                    self.det_model = YOLO(det_path)
                     self.models_status["detector"]["loaded"] = True
-                    logger.info("Loaded detector model: %s (%s)", fm.DETECTOR_MODEL_PATH, self.device)
+                    logger.info("Loaded detector model: %s (%s)", det_path, self.device)
                 else:
-                    raise FileNotFoundError(f"Detector weights missing: {fm.DETECTOR_MODEL_PATH}")
+                    raise FileNotFoundError(f"Detector weights missing: {det_path}")
 
                 if os.path.isfile(fm.POSE_MODEL_PATH):
                     self.pose_model = YOLO(fm.POSE_MODEL_PATH)
@@ -81,14 +85,6 @@ class VisionEngine:
                     self.classifier_model = YOLO(fm.CLASSIFIER_MODEL_PATH)
                     self.models_status["classifier"]["loaded"] = True
                     logger.info("Loaded classifier model: %s", fm.CLASSIFIER_MODEL_PATH)
-
-                # Warmup pass so first live stream frame has zero cold-start spike
-                dummy = np.zeros((480, 640, 3), dtype=np.uint8)
-                self.det_model(dummy, imgsz=fm.INFERENCE_SIZE, conf=0.25, classes=fm.TARGET_CLASSES, verbose=False)
-                if self.pose_model is not None:
-                    self.pose_model(dummy, imgsz=320, conf=0.35, verbose=False)
-                if self.classifier_model is not None:
-                    self.classifier_model(dummy[0:64, 0:64], verbose=False)
 
                 self._loaded = True
                 self._load_error = None
