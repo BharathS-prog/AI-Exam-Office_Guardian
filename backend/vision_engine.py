@@ -11,28 +11,6 @@ import threading
 from collections import deque
 from pathlib import Path
 
-import cv2
-import numpy as np
-
-from face_monitor import (
-    BASE_DIR,
-    DETECTOR_MODEL_PATH,
-    POSE_MODEL_PATH,
-    CLASSIFIER_MODEL_PATH,
-    TARGET_CLASSES,
-    PERSON_CLASS,
-    PHONE_CLASS,
-    DESK_ITEM_CLASSES,
-    INFERENCE_SIZE,
-    PHONE_HISTORY_SIZE,
-    PHONE_HITS_REQUIRED,
-    PHONE_CLEAR_FRAMES,
-    EVENT_COOLDOWN_SECONDS,
-    is_valid_phone_geometry,
-    check_phone_association,
-    GuardianMonitor,
-)
-
 logger = logging.getLogger("VisionEngine")
 
 
@@ -48,18 +26,21 @@ class VisionEngine:
         self.det_model = None
         self.pose_model = None
         self.classifier_model = None
+        self._fm = None
 
         # Per-session temporal tracking: { session_id: { user_id: state_dict } }
         self.session_person_states = {}
         self._session_pose_cache = {}
         self._session_frame_counters = {}
-        self._skeleton_helper = GuardianMonitor.__new__(GuardianMonitor)
+        self._skeleton_helper = None
         self.device = "cpu"
 
+        base_dir = Path(__file__).resolve().parent
+        detector_name = "yolov8s.pt" if (base_dir / "yolov8s.pt").is_file() else "yolov8n.pt"
         self.models_status = {
-            "detector": {"name": os.path.basename(DETECTOR_MODEL_PATH), "loaded": False},
-            "pose": {"name": os.path.basename(POSE_MODEL_PATH), "loaded": False},
-            "classifier": {"name": os.path.basename(CLASSIFIER_MODEL_PATH), "loaded": False},
+            "detector": {"name": detector_name, "loaded": False},
+            "pose": {"name": "yolov8n-pose.pt", "loaded": False},
+            "classifier": {"name": "guardian_classifier.pt", "loaded": False},
         }
 
     def ensure_loaded(self):
@@ -69,34 +50,41 @@ class VisionEngine:
             if self._loaded:
                 return True
             try:
+                import numpy as np
                 from ultralytics import YOLO
                 import torch
+                import face_monitor as fm
+
+                self._fm = fm
+                if self._skeleton_helper is None:
+                    self._skeleton_helper = fm.GuardianMonitor.__new__(fm.GuardianMonitor)
+
                 try:
                     self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
                     torch.set_num_threads(int(os.environ.get("TORCH_THREADS", "4")))
                 except Exception:
                     self.device = "cpu"
 
-                if os.path.isfile(DETECTOR_MODEL_PATH):
-                    self.det_model = YOLO(DETECTOR_MODEL_PATH)
+                if os.path.isfile(fm.DETECTOR_MODEL_PATH):
+                    self.det_model = YOLO(fm.DETECTOR_MODEL_PATH)
                     self.models_status["detector"]["loaded"] = True
-                    logger.info("Loaded detector model: %s (%s)", DETECTOR_MODEL_PATH, self.device)
+                    logger.info("Loaded detector model: %s (%s)", fm.DETECTOR_MODEL_PATH, self.device)
                 else:
-                    raise FileNotFoundError(f"Detector weights missing: {DETECTOR_MODEL_PATH}")
+                    raise FileNotFoundError(f"Detector weights missing: {fm.DETECTOR_MODEL_PATH}")
 
-                if os.path.isfile(POSE_MODEL_PATH):
-                    self.pose_model = YOLO(POSE_MODEL_PATH)
+                if os.path.isfile(fm.POSE_MODEL_PATH):
+                    self.pose_model = YOLO(fm.POSE_MODEL_PATH)
                     self.models_status["pose"]["loaded"] = True
-                    logger.info("Loaded pose model: %s", POSE_MODEL_PATH)
+                    logger.info("Loaded pose model: %s", fm.POSE_MODEL_PATH)
 
-                if os.path.isfile(CLASSIFIER_MODEL_PATH):
-                    self.classifier_model = YOLO(CLASSIFIER_MODEL_PATH)
+                if os.path.isfile(fm.CLASSIFIER_MODEL_PATH):
+                    self.classifier_model = YOLO(fm.CLASSIFIER_MODEL_PATH)
                     self.models_status["classifier"]["loaded"] = True
-                    logger.info("Loaded classifier model: %s", CLASSIFIER_MODEL_PATH)
+                    logger.info("Loaded classifier model: %s", fm.CLASSIFIER_MODEL_PATH)
 
                 # Warmup pass so first live stream frame has zero cold-start spike
                 dummy = np.zeros((480, 640, 3), dtype=np.uint8)
-                self.det_model(dummy, imgsz=INFERENCE_SIZE, conf=0.25, classes=TARGET_CLASSES, verbose=False)
+                self.det_model(dummy, imgsz=fm.INFERENCE_SIZE, conf=0.25, classes=fm.TARGET_CLASSES, verbose=False)
                 if self.pose_model is not None:
                     self.pose_model(dummy, imgsz=320, conf=0.35, verbose=False)
                 if self.classifier_model is not None:
@@ -134,6 +122,7 @@ class VisionEngine:
                 "models": self.models_status,
             }
 
+        fm = self._fm
         sid = str(session_id or "DEMO_SESSION").strip().upper()
         cfg = session_config or {}
         rules = cfg.get("rules") or {
@@ -145,7 +134,7 @@ class VisionEngine:
         }
         thresholds = cfg.get("thresholds") or {}
         session_paused = (cfg.get("status") == "PAUSED")
-        hits_required = int(thresholds.get("phone_hits_required", PHONE_HITS_REQUIRED))
+        hits_required = int(thresholds.get("phone_hits_required", fm.PHONE_HITS_REQUIRED))
         head_turn_limit = float(thresholds.get("head_turn_seconds", 3.0))
         cls_conf_limit = float(thresholds.get("phone_conf", 0.60))
 
@@ -190,11 +179,11 @@ class VisionEngine:
                 skeleton_people = sorted(skeleton_people, key=sk_rank)
 
             # 2. Object Detection & Classifier Verification
-            det_res = self.det_model(frame_bgr, imgsz=INFERENCE_SIZE, conf=0.25, classes=TARGET_CLASSES, verbose=False)[0]
+            det_res = self.det_model(frame_bgr, imgsz=fm.INFERENCE_SIZE, conf=0.25, classes=fm.TARGET_CLASSES, verbose=False)[0]
 
             if not skeleton_people and det_res.boxes is not None:
                 for d in det_res.boxes:
-                    if int(d.cls[0].item()) == PERSON_CLASS and float(d.conf[0].item()) >= 0.35:
+                    if int(d.cls[0].item()) == fm.PERSON_CLASS and float(d.conf[0].item()) >= 0.35:
                         coords = [int(v) for v in d.xyxy[0].tolist()]
                         x1 = max(0, min(coords[0], frame_w - 1))
                         y1 = max(0, min(coords[1], frame_h - 1))
@@ -224,11 +213,11 @@ class VisionEngine:
                         continue
                     box = (x1, y1, x2, y2)
 
-                    if cls_id == PERSON_CLASS:
+                    if cls_id == fm.PERSON_CLASS:
                         continue
 
-                    if cls_id in DESK_ITEM_CLASSES and cls_id != PHONE_CLASS:
-                        name = DESK_ITEM_CLASSES[cls_id]
+                    if cls_id in fm.DESK_ITEM_CLASSES and cls_id != fm.PHONE_CLASS:
+                        name = fm.DESK_ITEM_CLASSES[cls_id]
                         annotated_objects.append({
                             "box": list(box),
                             "label": f"{name} (OK)",
@@ -238,8 +227,8 @@ class VisionEngine:
                         })
                         continue
 
-                    if cls_id == PHONE_CLASS:
-                        geo_ok, _ = is_valid_phone_geometry(box, frame_w, frame_h)
+                    if cls_id == fm.PHONE_CLASS:
+                        geo_ok, _ = fm.is_valid_phone_geometry(box, frame_w, frame_h)
                         if not geo_ok:
                             continue
 
@@ -303,7 +292,7 @@ class VisionEngine:
 
                 if user_id not in p_states:
                     p_states[user_id] = {
-                        "phone_history": deque(maxlen=PHONE_HISTORY_SIZE),
+                        "phone_history": deque(maxlen=fm.PHONE_HISTORY_SIZE),
                         "phone_active": False,
                         "review_state": "MONITORING_NORMAL",
                         "primary_assoc": "NONE",
@@ -323,12 +312,12 @@ class VisionEngine:
                 person_has_phone = False
                 primary_assoc = "NONE"
                 for _, ph_box in confirmed_phones:
-                    is_near, assoc_type, dist = check_phone_association(ph_box, p_box, sk.get("k_data"))
+                    is_near, assoc_type, dist = fm.check_phone_association(ph_box, p_box, sk.get("k_data"))
                     if is_near:
                         is_closest = True
                         for other_sk in skeleton_people:
                             if other_sk is not sk:
-                                _, _, other_dist = check_phone_association(ph_box, other_sk["box"], other_sk.get("k_data"))
+                                _, _, other_dist = fm.check_phone_association(ph_box, other_sk["box"], other_sk.get("k_data"))
                                 if other_dist >= 0 and other_dist < dist:
                                     is_closest = False
                                     break
@@ -358,7 +347,7 @@ class VisionEngine:
                 if not session_paused and hits >= hits_required and not state["phone_active"]:
                     state["phone_active"] = True
                     review_state = "REVIEW_REQUIRED"
-                    if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
+                    if now - state["last_event_time"] >= fm.EVENT_COOLDOWN_SECONDS:
                         state["score"] = min(100.0, state["score"] + 30.0)
                         state["last_event_time"] = now
                         events_triggered.append({
@@ -367,7 +356,7 @@ class VisionEngine:
                             "score": round(state["score"]),
                         })
 
-                if state["phone_active"] and state["phone_clear_frames"] >= PHONE_CLEAR_FRAMES:
+                if state["phone_active"] and state["phone_clear_frames"] >= fm.PHONE_CLEAR_FRAMES:
                     state["phone_active"] = False
                     state["phone_history"].clear()
                     review_state = "DETECTION_CLEARED"
@@ -383,7 +372,7 @@ class VisionEngine:
                     state["away_duration"] = 0.0
 
                 if not session_paused and rules.get("detect_head_turn", True) and state["away_duration"] >= head_turn_limit:
-                    if now - state["last_event_time"] >= EVENT_COOLDOWN_SECONDS:
+                    if now - state["last_event_time"] >= fm.EVENT_COOLDOWN_SECONDS:
                         state["score"] = min(100.0, state["score"] + 20.0)
                         state["last_event_time"] = now
                         events_triggered.append({
@@ -443,7 +432,7 @@ class VisionEngine:
             for uid, u_state in list(p_states.items()):
                 if uid not in current_ids:
                     u_state["phone_clear_frames"] += 1
-                    if u_state["phone_clear_frames"] >= PHONE_CLEAR_FRAMES:
+                    if u_state["phone_clear_frames"] >= fm.PHONE_CLEAR_FRAMES:
                         u_state["phone_active"] = False
                         u_state["phone_history"].clear()
                         u_state["review_state"] = "DETECTION_CLEARED"
