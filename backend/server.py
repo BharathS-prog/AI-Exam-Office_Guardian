@@ -53,24 +53,40 @@ app = Flask(
 )
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config["MAX_CONTENT_LENGTH"] = 12 * 1024 * 1024  # 12 MB max request body
-cors_origins = [origin.strip() for origin in os.environ.get("GUARDIAN_CORS_ORIGINS", "").split(",") if origin.strip()]
-if "*" in cors_origins:
+
+# CORS Configuration (Vercel Frontend + Local Dev + Optional Env Overrides)
+default_cors_origins = [
+    "https://ai-exam-officeguardian-frontend.vercel.app",
+    "http://localhost:5000",
+    "http://127.0.0.1:5000",
+]
+env_cors_origins = [
+    origin.strip()
+    for origin in os.environ.get("GUARDIAN_CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+if "*" in env_cors_origins:
     raise ValueError("GUARDIAN_CORS_ORIGINS must contain explicit origins, not '*'.")
-if cors_origins:
-    CORS(app, origins=cors_origins, supports_credentials=True)
+
+cors_origins = list(dict.fromkeys(default_cors_origins + env_cors_origins))
+CORS(app, origins=cors_origins, supports_credentials=True)
+
 secret_key = os.environ.get("GUARDIAN_SECRET_KEY")
 if not secret_key:
     secret_key = secrets.token_urlsafe(32)
     logger.warning("GUARDIAN_SECRET_KEY is unset; using an ephemeral session secret. Sessions will not survive restarts.")
 app.config["SECRET_KEY"] = secret_key
 app.config["SESSION_COOKIE_HTTPONLY"] = True
-cookie_samesite = os.environ.get("GUARDIAN_COOKIE_SAMESITE", "Lax").strip()
+
+# Cross-Origin Cookie Settings (Required for Vercel -> Render session cookies)
+cookie_samesite = os.environ.get("GUARDIAN_COOKIE_SAMESITE", "None").strip()
 app.config["SESSION_COOKIE_SAMESITE"] = cookie_samesite
 app.config["SESSION_COOKIE_SECURE"] = (
     cookie_samesite.lower() == "none"
-    or os.environ.get("GUARDIAN_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes", "on")
+    or os.environ.get("GUARDIAN_COOKIE_SECURE", "true").strip().lower() in ("1", "true", "yes", "on")
 )
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=12)
+
 API_TOKEN = os.environ.get("GUARDIAN_API_TOKEN", "")
 STAFF_SOCKET_ROOM = "guardian_staff"
 _SOCKET_LOCK = threading.Lock()
@@ -93,7 +109,7 @@ API_BASE_URL = (
 
 try:
     from flask_socketio import SocketIO
-    socketio = SocketIO(app, cors_allowed_origins=cors_origins or None, async_mode="threading", logger=False, engineio_logger=False)
+    socketio = SocketIO(app, cors_allowed_origins=cors_origins, async_mode="threading", logger=False, engineio_logger=False)
 except ImportError:
     socketio = None
 
@@ -151,6 +167,10 @@ def _valid_api_token():
 
 @app.before_request
 def enforce_access_control():
+    # Step 3: Allow CORS preflight (OPTIONS) and public /health checks without auth
+    if request.method == "OPTIONS" or request.path == "/health":
+        return None
+
     endpoint = request.endpoint
     if endpoint in ("static", "health", "login_page", "login_api", "logout"):
         return None
@@ -222,7 +242,6 @@ def _disconnect_user_sockets(user_id):
             logger.debug("Unable to disconnect expired Socket.IO client")
 
 # In-memory live state registry per session ID
-# Format: { session_id: { "timestamp": iso, "people": [...], "people_count": int, "camera_active": bool, ... } }
 live_sessions = {}
 SERVER_START_TIME = time.monotonic()
 API_ERRORS_COUNT = 0
@@ -260,7 +279,6 @@ class CameraManager:
                     continue
                 rc = self.proc.poll()
                 if rc is not None:
-                    # Process exited
                     if rc == 0:
                         logger.info("[CameraManager] Camera monitor exited cleanly (code 0).")
                         self.desired_running = False
@@ -319,7 +337,6 @@ class CameraManager:
                         "session_id": self.session_id,
                         "status": self.status
                     }
-                # Switching session: stop old cleanly first
                 self._terminate_locked()
 
             self.desired_running = True
@@ -471,7 +488,7 @@ def init_db():
     logger.info("Verifying and migrating database schema...")
     with get_db() as conn:
         cur = conn.cursor()
-        
+
         # 1. Violations table
         cur.execute("""
             CREATE TABLE IF NOT EXISTS violations (
@@ -485,11 +502,10 @@ def init_db():
                 evidence_path TEXT
             )
         """)
-        
-        # Inspect columns for existing violations table
+
         cur.execute("PRAGMA table_info(violations)")
         existing_cols = {row["name"] for row in cur.fetchall()}
-        
+
         if "session_id" not in existing_cols:
             logger.info("Migrating violations: Adding session_id column")
             cur.execute("ALTER TABLE violations ADD COLUMN session_id TEXT DEFAULT 'DEMO_SESSION'")
@@ -510,7 +526,7 @@ def init_db():
                 password TEXT NOT NULL
             )
         """)
-        
+
         # 3. Exam submissions table
         cur.execute("""
             CREATE TABLE IF NOT EXISTS exam_submissions (
@@ -522,7 +538,7 @@ def init_db():
             )
         """)
 
-        # 4. BLE Hardware RF Scans table (for ESP32 microcontroller scanner integration)
+        # 4. BLE Hardware RF Scans table
         cur.execute("""
             CREATE TABLE IF NOT EXISTS ble_devices (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -534,7 +550,7 @@ def init_db():
             )
         """)
 
-        # 5. Sessions metadata & configuration table (Phase 3 & 6)
+        # 5. Sessions metadata & configuration table
         cur.execute("""
             CREATE TABLE IF NOT EXISTS sessions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -550,12 +566,10 @@ def init_db():
             )
         """)
 
-        # Safe indexes for query performance (Phase 9)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_violations_session ON violations(session_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_violations_timestamp ON violations(timestamp)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_violations_status ON violations(status)")
 
-        # Backfill existing historical violation sessions without altering existing records
         cur.execute("""
             SELECT session_id, MIN(timestamp) as first_ts, MAX(timestamp) as last_ts
             FROM violations
@@ -571,15 +585,12 @@ def init_db():
                 VALUES (?, ?, 'EXAM', 60, 'COMPLETED', ?, ?, ?)
             """, (sid, f"Session {sid}", default_rules, row["first_ts"] or datetime.now().isoformat(timespec="seconds"), row["first_ts"]))
 
-        # Ensure DEMO_SESSION always exists as a valid session row
         cur.execute("""
             INSERT OR IGNORE INTO sessions
             (session_id, session_name, session_type, duration_minutes, status, rules_json, created_at, started_at)
             VALUES ('DEMO_SESSION', 'Default Demo Exam Session', 'EXAM', 60, 'ACTIVE', ?, ?, ?)
         """, (json.dumps(SESSION_TYPE_CONFIGS["EXAM"]["rules"]), datetime.now().isoformat(timespec="seconds"), datetime.now().isoformat(timespec="seconds")))
-        
-        # Remove only the two known legacy demo accounts if they still use
-        # their exact weak default password digests.
+
         cur.execute(
             "DELETE FROM users WHERE (user_id = ? AND password = ?) OR (user_id = ? AND password = ?)",
             (
@@ -697,7 +708,7 @@ def get_state():
     session_id = request.args.get("session_id", "DEMO_SESSION").strip().upper()
     if session_id in live_sessions:
         return jsonify(live_sessions[session_id])
-    
+
     return jsonify({
         "session_id": session_id,
         "timestamp": None,
@@ -759,11 +770,6 @@ def update_state():
 # ---------------------------------------------------------------------------
 @app.post("/api/stream/frame")
 def process_browser_frame():
-    """
-    Receives a compressed JPEG frame from the browser getUserMedia() stream,
-    runs shared VisionEngine (YOLOv8s + Pose + Classifier) with session rules,
-    persists triggered events & evidence to SQLite/disk, and returns detections.
-    """
     client_ip = request.remote_addr or "unknown"
     if not _check_rate_limit(f"stream:{client_ip}", max_calls=120, window_sec=10.0):
         return jsonify({"ok": False, "error": "Stream rate limit exceeded"}), 429
@@ -796,7 +802,6 @@ def process_browser_frame():
     except Exception as exc:
         return jsonify({"ok": False, "error": f"Frame decode failed: {exc}"}), 400
 
-    # Fetch session config from SQLite
     session_cfg = get_session_config("EXAM")
     session_status = "ACTIVE"
     try:
@@ -850,7 +855,6 @@ def process_browser_frame():
         "received_at": now_iso,
     }
 
-    # Persist any triggered events + evidence screenshot to disk & SQLite
     saved_events = []
     if res["events_triggered"]:
         try:
@@ -930,21 +934,18 @@ def add_violation():
     timestamp = str(data.get("timestamp") or datetime.now().isoformat(timespec="seconds"))
     evidence_path = None
 
-    # Handle optional base64 screenshot evidence
     encoded = data.get("screenshot")
     if encoded and isinstance(encoded, str):
         try:
             if "," in encoded and "base64" in encoded:
                 encoded = encoded.split(",", 1)[1]
             image_bytes = base64.b64decode(encoded.strip(), validate=False)
-            
-            # Basic sanity check: image should be >= 100 bytes and <= 8MB
+
             if 100 <= len(image_bytes) <= 8 * 1024 * 1024:
                 file_ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                 fname = f"{safe_name(session_id)}_{safe_name(user_id)}_{file_ts}.jpg"
                 full_path = EVIDENCE_DIR / fname
                 full_path.write_bytes(image_bytes)
-                # Store normalized path using forward slashes
                 evidence_path = f"evidence/{fname}"
                 logger.info("Saved evidence screenshot: %s (%d bytes)", fname, len(image_bytes))
             else:
@@ -1032,7 +1033,6 @@ def get_violations():
             for r in rows:
                 d = dict(r)
                 if d.get("evidence_path"):
-                    # Normalize backslashes if any remain
                     d["evidence_path"] = str(d["evidence_path"]).replace("\\", "/")
                     d["evidence_url"] = f"/api/evidence/{Path(d['evidence_path']).name}"
                 else:
@@ -1135,7 +1135,6 @@ def get_sessions():
                 "last_activity": live_info.get("timestamp") or v_info.get("last_activity") or meta.get("created_at")
             })
 
-        # Sort active first, then most recent activity
         merged.sort(key=lambda x: (x["status"] == "ACTIVE", x["last_activity"] or ""), reverse=True)
         return jsonify(merged)
     except Exception as exc:
@@ -1277,7 +1276,6 @@ def update_session_state(session_id):
             cur = conn.cursor()
             row = cur.execute("SELECT * FROM sessions WHERE session_id = ?", (sid,)).fetchone()
             if not row:
-                # Auto-create if referencing an existing legacy/live session
                 stype = normalize_session_type(data.get("session_type", "EXAM"))
                 cfg = get_session_config(stype)
                 cur.execute("""
@@ -1314,7 +1312,6 @@ def update_session_state(session_id):
                 cur.execute(f"UPDATE sessions SET {', '.join(updates)} WHERE session_id = ?", params)
                 conn.commit()
 
-        # Sync camera manager on start/stop actions
         if action == "start":
             camera_manager.start(session_id=sid)
         elif action in ("stop", "complete") and camera_manager.session_id == sid:
@@ -1353,54 +1350,44 @@ def get_analytics():
 
             where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
-            # Session aggregates
             total_sessions = cur.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
             completed_sessions = cur.execute("SELECT COUNT(*) FROM sessions WHERE status = 'COMPLETED'").fetchone()[0]
             avg_duration = cur.execute("SELECT COALESCE(AVG(duration_minutes), 60) FROM sessions").fetchone()[0]
 
-            # Filtered event aggregates
             total_events = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql}", params).fetchone()[0]
             total_candidates = cur.execute(f"SELECT COUNT(DISTINCT user_id) FROM violations {where_sql}", params).fetchone()[0]
 
-            # Categories
             cat_rows = cur.execute(
                 f"SELECT violation_type as type, COUNT(*) as count FROM violations {where_sql} GROUP BY violation_type ORDER BY count DESC",
                 params
             ).fetchall()
 
-            # Risk distribution
             and_or = "AND" if where_sql else "WHERE"
             risk_high = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} score >= 40", params).fetchone()[0]
             risk_medium = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} score >= 20 AND score < 40", params).fetchone()[0]
             risk_low = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} score < 20", params).fetchone()[0]
 
-            # Review status counts
             reviewed_cnt = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} status = 'REVIEWED'", params).fetchone()[0]
             pending_cnt = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} status = 'PENDING'", params).fetchone()[0]
             dismissed_cnt = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} status = 'DISMISSED'", params).fetchone()[0]
 
-            # Evidence count
             with_ev = cur.execute(f"SELECT COUNT(*) FROM violations {where_sql} {and_or} evidence_path IS NOT NULL AND evidence_path != ''", params).fetchone()[0]
 
-            # Daily activity trend
             daily_rows = cur.execute(
                 f"SELECT substr(timestamp, 1, 10) as day, COUNT(*) as count FROM violations {where_sql} GROUP BY day ORDER BY day DESC LIMIT 14",
                 params
             ).fetchall()
 
-            # Session-wise breakdown
             sess_rows = cur.execute(
                 f"SELECT session_id, COUNT(*) as count, COUNT(DISTINCT user_id) as candidates, MAX(score) as max_score FROM violations {where_sql} GROUP BY session_id ORDER BY count DESC",
                 params
             ).fetchall()
 
-            # Candidate-wise breakdown
             cand_rows = cur.execute(
                 f"SELECT user_id, COUNT(*) as events, SUM(CASE WHEN status='REVIEWED' THEN 1 ELSE 0 END) as reviewed, MAX(score) as max_score FROM violations {where_sql} GROUP BY user_id ORDER BY events DESC LIMIT 15",
                 params
             ).fetchall()
 
-            # Filtered timeline
             timeline_rows = cur.execute(
                 f"SELECT id, session_id, user_id, violation_type, score, status, timestamp FROM violations {where_sql} ORDER BY id DESC LIMIT 20",
                 params
@@ -1443,87 +1430,60 @@ def get_stats():
     try:
         with get_db() as conn:
             cur = conn.cursor()
-            
+
             filter_sql = " WHERE session_id = ?" if (session_id and session_id != "ALL") else ""
             params = [session_id] if (session_id and session_id != "ALL") else []
 
-            # Total violations
             cur.execute(f"SELECT COUNT(*) FROM violations {filter_sql}", params)
             total_violations = cur.fetchone()[0]
 
-            # High priority (score >= 50 or review-required)
             cur.execute(
-                f"SELECT COUNT(*) FROM violations {filter_sql} " + 
+                f"SELECT COUNT(*) FROM violations {filter_sql} " +
                 ("AND" if filter_sql else "WHERE") + " (score >= 50 OR violation_type LIKE '%REVIEW%')",
                 params
             )
             high_priority_count = cur.fetchone()[0]
 
-            # Pending / Reviewed / Dismissed counts
             and_or_where = "AND" if filter_sql else "WHERE"
-            cur.execute(
-                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} status = 'PENDING'",
-                params
-            )
+            cur.execute(f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} status = 'PENDING'", params)
             pending_count = cur.fetchone()[0]
 
-            cur.execute(
-                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} status = 'REVIEWED'",
-                params
-            )
+            cur.execute(f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} status = 'REVIEWED'", params)
             reviewed_count = cur.fetchone()[0]
 
-            cur.execute(
-                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} status = 'DISMISSED'",
-                params
-            )
+            cur.execute(f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} status = 'DISMISSED'", params)
             dismissed_count = cur.fetchone()[0]
 
-            # Risk distribution (High >= 40, Medium 20-39, Low < 20)
-            cur.execute(
-                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} score >= 40",
-                params
-            )
+            cur.execute(f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} score >= 40", params)
             risk_high = cur.fetchone()[0]
 
-            cur.execute(
-                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} score >= 20 AND score < 40",
-                params
-            )
+            cur.execute(f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} score >= 20 AND score < 40", params)
             risk_medium = cur.fetchone()[0]
 
-            cur.execute(
-                f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} score < 20",
-                params
-            )
+            cur.execute(f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} score < 20", params)
             risk_low = cur.fetchone()[0]
 
-            # Evidence retention count from DB
             cur.execute(
                 f"SELECT COUNT(*) FROM violations {filter_sql} {and_or_where} evidence_path IS NOT NULL AND evidence_path != ''",
                 params
             )
             with_evidence_count = cur.fetchone()[0]
 
-            # Category distribution
             cur.execute(
                 f"SELECT violation_type, COUNT(*) as count FROM violations {filter_sql} GROUP BY violation_type ORDER BY count DESC",
                 params
             )
             categories = [{"type": row["violation_type"], "count": row["count"]} for row in cur.fetchall()]
 
-            # Timeline of recent 15 events
             cur.execute(
                 f"SELECT id, session_id, user_id, violation_type, score, status, timestamp FROM violations {filter_sql} ORDER BY id DESC LIMIT 15",
                 params
             )
             recent_events = [dict(r) for r in cur.fetchall()]
 
-            # BLE RF devices count (ESP32 scanner)
             cur.execute(f"SELECT COUNT(*) FROM ble_devices {filter_sql}", params)
             ble_count = cur.fetchone()[0]
 
-        # Live stats
         if session_id and session_id != "ALL":
             active_people = live_sessions.get(session_id, {}).get("people_count", 0)
         else:
@@ -1599,7 +1559,7 @@ def list_evidence():
                 file_path = EVIDENCE_DIR / fname
                 exists = file_path.is_file()
                 size = file_path.stat().st_size if exists else 0
-                
+
                 items.append({
                     "id": r["id"],
                     "session_id": r["session_id"],
@@ -1652,7 +1612,7 @@ def add_user():
             cur.execute("SELECT id FROM users WHERE user_id = ?", (user_id,))
             if cur.fetchone():
                 return jsonify({"success": False, "message": f"User ID '{user_id}' already exists."}), 409
-            
+
             cur.execute("INSERT INTO users (user_id, name, role, password) VALUES (?, ?, ?, ?)",
                         (user_id, name, role, hashed))
             conn.commit()
@@ -1759,7 +1719,7 @@ def get_session_report(session_id):
                     SELECT id, session_id, user_id, violation_type, score, status, timestamp, evidence_path
                     FROM violations WHERE session_id = ? ORDER BY id ASC
                 """, (sid,)).fetchall()
-            
+
             violations = [dict(r) for r in rows]
             total_score = sum(v["score"] for v in violations)
             high_risk = any(v["score"] >= 50 for v in violations)
@@ -1803,6 +1763,7 @@ def download_session_pdf(session_id):
     except Exception as exc:
         logger.exception("Failed to generate PDF for %s: %s", sid, exc)
         return jsonify({"ok": False, "error": str(exc)}), 500
+
 # ---------------------------------------------------------------------------
 # Hardware IoT / ESP32 BLE Device Scanner API
 # ---------------------------------------------------------------------------
@@ -1833,7 +1794,6 @@ def record_device_scan():
     try:
         with get_db() as conn:
             cur = conn.cursor()
-            # Upsert or insert device
             cur.execute("SELECT id FROM ble_devices WHERE device_id = ? AND session_id = ?", (device_id, session_id))
             row = cur.fetchone()
             if row:
@@ -1847,7 +1807,6 @@ def record_device_scan():
                     (session_id, device_id, rssi, proximity, now_iso)
                 )
 
-            # Proximity Alert: if a device is in immediate proximity (RSSI >= -50 dBm), create review candidate event
             if rssi >= -50:
                 cur.execute("""
                     INSERT INTO violations
@@ -1900,15 +1859,13 @@ if __name__ == "__main__":
     STARTUP_STAGES["server"] = "RUNNING"
 
     logger.info("==================================================")
-    logger.info("   🛡️  AI EXAM & OFFICE GUARDIAN SERVER STARTED")
+    logger.info("   AI EXAM & OFFICE GUARDIAN SERVER STARTED")
     logger.info("   Dashboard URL:  http://%s:%d/", host, port)
     logger.info("   Health Check:   http://%s:%d/health", host, port)
     logger.info("   Admin Panel:    http://%s:%d/admin", host, port)
     logger.info("   Student Portal: http://%s:%d/login", host, port)
     logger.info("==================================================")
 
-    # Auto-start local OpenCV camera only when explicitly enabled (AUTO_START_CAMERA=1)
-    # In Single-Link / Browser Camera mode (default), the dashboard captures via getUserMedia()
     if os.environ.get("AUTO_START_CAMERA", "0") == "1" and os.environ.get("WERKZEUG_RUN_MAIN") != "false":
         default_sid = os.environ.get("GUARDIAN_SESSION", "DEMO_SESSION")
         camera_manager.start(session_id=default_sid)
@@ -1928,4 +1885,3 @@ if __name__ == "__main__":
                 app.run(host=host, port=port, debug=False, threaded=True)
         else:
             app.run(host=host, port=port, debug=False, threaded=True)
-
