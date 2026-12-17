@@ -1,0 +1,10 @@
+{
+  "rewrites": [
+    { "source": "/", "destination": "/templates/index.html" },
+    { "source": "/dashboard", "destination": "/templates/dashboard.html" },
+    { "source": "/admin", "destination": "/templates/admin.html" },
+    { "source": "/login", "destination": "/templates/login.html" },
+    { "source": "/session", "destination": "/templates/session.html" },
+    { "source": "/static/(.*)", "destination": "/static/$1" }
+  ]
+}
