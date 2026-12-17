@@ -1910,6 +1910,19 @@ def get_detected_devices():
 init_db()
 STARTUP_STAGES["database"] = "READY"
 
+# Preload AI Vision models in background so first camera frame tracks instantly
+def _preload_vision_models():
+    try:
+        from vision_engine import vision_engine
+        if hasattr(vision_engine, "_ensure_models"):
+            vision_engine._ensure_models()
+        STARTUP_STAGES["models"] = "LOADED"
+        logger.info("Vision models preloaded in background.")
+    except Exception as exc:
+        logger.warning("Background model preload skipped: %s", exc)
+
+threading.Thread(target=_preload_vision_models, daemon=True).start()
+
 # ---------------------------------------------------------------------------
 # Application Initialization & Entry Point
 # ---------------------------------------------------------------------------

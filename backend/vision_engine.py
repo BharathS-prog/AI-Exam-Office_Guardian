@@ -144,7 +144,7 @@ class VisionEngine:
             skeleton_people = []
             if self.pose_model is not None:
                 if cnt % 2 == 1 or sid not in self._session_pose_cache:
-                    pose_res = self.pose_model(frame_bgr, imgsz=320, conf=0.35, verbose=False)[0]
+                    pose_res = self.pose_model(frame_bgr, imgsz=320, conf=0.25, verbose=False)[0]
                     if pose_res.boxes is not None and len(pose_res.boxes) > 0:
                         for b, kp in zip(pose_res.boxes, pose_res.keypoints):
                             coords = [int(v) for v in b.xyxy[0].tolist()]
@@ -407,7 +407,7 @@ class VisionEngine:
                     status = "LOOKING DOWN (DESK / LAP)"
                     color = "#38bdf8"
                 else:
-                    if sk.get("k_data") is None or gaze == "FACE_NOT_VISIBLE":
+                    if (sk.get("k_data") is None and sk.get("conf", 0) < 0.80) or gaze == "NO_FACE":
                         status = "FACE NOT VISIBLE"
                         color = "#f59e0b"
                     else:
