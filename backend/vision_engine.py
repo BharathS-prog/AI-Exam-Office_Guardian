@@ -154,6 +154,9 @@ class VisionEngine:
                             y2 = max(0, min(coords[3], frame_h - 1))
                             conf = float(b.conf[0])
                             k_data = kp.data[0].cpu().numpy()
+                            head_pts = sum(1 for i in range(5) if len(k_data) > i and float(k_data[i][2]) >= 0.35)
+                            if conf < 0.68 or head_pts < 2:
+                                continue
                             gaze, actions = self._skeleton_helper.analyze_person_skeleton(k_data, frame_w, frame_h)
                             skeleton_people.append({
                                 "box": (x1, y1, x2, y2),
@@ -179,7 +182,7 @@ class VisionEngine:
 
             if not skeleton_people and det_res.boxes is not None:
                 for d in det_res.boxes:
-                    if int(d.cls[0].item()) == fm.PERSON_CLASS and float(d.conf[0].item()) >= 0.35:
+                    if int(d.cls[0].item()) == fm.PERSON_CLASS and float(d.conf[0].item()) >= 0.70:
                         coords = [int(v) for v in d.xyxy[0].tolist()]
                         x1 = max(0, min(coords[0], frame_w - 1))
                         y1 = max(0, min(coords[1], frame_h - 1))
@@ -188,8 +191,8 @@ class VisionEngine:
                         skeleton_people.append({
                             "box": (x1, y1, x2, y2),
                             "conf": float(d.conf[0].item()),
-                            "gaze": "FACING_SCREEN",
-                            "actions": ["ATTENTIVE"],
+                            "gaze": "FACE_NOT_VISIBLE",
+                            "actions": ["FACE_NOT_VISIBLE"],
                             "k_data": None,
                         })
 
@@ -348,6 +351,8 @@ class VisionEngine:
                         state["last_event_time"] = now
                         events_triggered.append({
                             "user_id": user_id,
+                            "track_id": idx + 1,
+                            "id": idx + 1,
                             "violation_type": f"POTENTIAL PHONE DETECTED ({primary_assoc}) - REVIEW REQUIRED",
                             "score": round(state["score"]),
                         })
@@ -402,8 +407,12 @@ class VisionEngine:
                     status = "LOOKING DOWN (DESK / LAP)"
                     color = "#38bdf8"
                 else:
-                    status = "ATTENTIVE (FACING SCREEN)"
-                    color = "#10b981"
+                    if sk.get("k_data") is None or gaze == "FACE_NOT_VISIBLE":
+                        status = "FACE NOT VISIBLE"
+                        color = "#f59e0b"
+                    else:
+                        status = "ATTENTIVE (FACING SCREEN)"
+                        color = "#10b981"
 
                 if num_candidates > 1 and idx > 0 and rules.get("detect_multi_person", True):
                     status = "UNAUTHORIZED PERSON IN VIEW"
