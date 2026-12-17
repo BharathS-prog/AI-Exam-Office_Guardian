@@ -674,7 +674,68 @@ def get_monitor_session_config(session_id):
 # ---------------------------------------------------------------------------
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok"}), 200
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    uptime_sec = round(max(0.0, time.monotonic() - SERVER_START_TIME), 1)
+
+    # Camera status (include live browser stream if active)
+    cam_status = camera_manager.get_status()
+    active_browser = [v for v in live_sessions.values() if v.get("camera_active")]
+    if active_browser and not cam_status.get("camera_active"):
+        latest = max(active_browser, key=lambda v: v.get("received_at") or "")
+        cam_status["camera_active"] = True
+        cam_status["running"] = True
+        cam_status["camera_backend"] = latest.get("camera_backend", "BROWSER_MEDIA")
+        cam_status["last_heartbeat"] = latest.get("received_at")
+
+    # Database status
+    db_info = {"connected": False, "wal_mode": False, "records": 0, "size_mb": 0.0}
+    try:
+        with get_db() as conn:
+            jm = conn.execute("PRAGMA journal_mode;").fetchone()
+            cnt = conn.execute("SELECT COUNT(*) FROM violations").fetchone()[0]
+        db_size = round(DB_PATH.stat().st_size / (1024 * 1024), 2) if DB_PATH.is_file() else 0.0
+        db_info = {
+            "connected": True,
+            "wal_mode": bool(jm and str(jm[0]).lower() == "wal"),
+            "records": cnt,
+            "size_mb": db_size,
+        }
+    except Exception:
+        pass
+
+    # Evidence storage status
+    ev_files = list(EVIDENCE_DIR.glob("*.jpg")) if EVIDENCE_DIR.is_dir() else []
+    ev_bytes = sum(f.stat().st_size for f in ev_files if f.is_file())
+    ev_info = {
+        "accessible": EVIDENCE_DIR.is_dir(),
+        "file_count": len(ev_files),
+        "count": len(ev_files),
+        "size_mb": round(ev_bytes / (1024 * 1024), 2),
+    }
+
+    # Models status
+    models_loaded = STARTUP_STAGES.get("models") == "LOADED"
+    det_path = BASE_DIR / "yolov8s.pt"
+    pose_path = BASE_DIR / "yolov8n-pose.pt"
+    cls_path = BASE_DIR / "guardian_classifier.pt"
+    models_info = {
+        "detector": {"name": "yolov8s.pt", "exists": det_path.is_file() or models_loaded, "loaded": models_loaded},
+        "pose": {"name": "yolov8n-pose.pt", "exists": pose_path.is_file() or models_loaded, "loaded": models_loaded},
+        "classifier": {"name": "guardian_classifier.pt", "exists": cls_path.is_file() or models_loaded, "loaded": models_loaded},
+    }
+
+    return jsonify({
+        "ok": True,
+        "status": "healthy",
+        "timestamp": now_iso,
+        "uptime_seconds": uptime_sec,
+        "api_errors_count": API_ERRORS_COUNT,
+        "camera": cam_status,
+        "models": models_info,
+        "database": db_info,
+        "evidence_storage": ev_info,
+        "startup_stages": STARTUP_STAGES,
+    }), 200
 
 
 # ---------------------------------------------------------------------------
