@@ -791,6 +791,25 @@ def stop_camera_service():
 @app.get("/api/state")
 def get_state():
     session_id = request.args.get("session_id", "DEMO_SESSION").strip().upper()
+    if session_id == "ALL" and live_sessions:
+        all_people = []
+        latest_ts = None
+        any_active = False
+        for sid, st in live_sessions.items():
+            all_people.extend(st.get("people", []))
+            if st.get("camera_active"):
+                any_active = True
+            ts = st.get("timestamp")
+            if ts and (not latest_ts or ts > latest_ts):
+                latest_ts = ts
+        return jsonify({
+            "session_id": "ALL",
+            "timestamp": latest_ts,
+            "people": all_people,
+            "people_count": len(all_people),
+            "camera_active": any_active,
+            "status": "ACTIVE" if any_active else "AWAITING_MONITOR"
+        })
     if session_id in live_sessions:
         return jsonify(live_sessions[session_id])
 
