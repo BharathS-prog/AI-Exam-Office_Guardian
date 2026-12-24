@@ -13,9 +13,26 @@
     return base ? `${base}/${cleanPath}` : `/${cleanPath}`;
   };
 
-  window.apiFetch = (path, options = {}) =>
-    fetch(window.apiUrl(path), {
+  window.apiFetch = async (path, options = {}) => {
+    const token = localStorage.getItem('guardian_token');
+    const headers = new Headers(options.headers || {});
+    if (token && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+
+    const res = await fetch(window.apiUrl(path), {
       ...options,
+      headers,
       credentials: options.credentials || 'include',
     });
+
+    if (res.status === 401 && !String(path).includes('/login') && !String(path).includes('/auth/')) {
+      localStorage.removeItem('guardian_token');
+      if (!window.location.pathname.includes('/login')) {
+        window.location.href = '/login';
+      }
+    }
+
+    return res;
+  };
 })();

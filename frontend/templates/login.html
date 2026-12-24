@@ -1,107 +1,110 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="api-base-url" content="https://ai-exam-office-guardian.onrender.com">
-  <title>Candidate Portal Login | AI Exam Guardian</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/css/dashboard.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Guardian Candidate Portal</title>
+  <script src="/static/js/api.js"></script>
   <style>
-    body {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      height: 100vh;
-      background: radial-gradient(circle at 50% 30%, #131c31 0%, #080c16 80%);
-    }
-    .auth-card {
-      width: 100%;
-      max-width: 400px;
-      background: var(--bg-surface);
-      border: 1px solid var(--border-subtle);
-      border-radius: var(--radius-lg);
-      padding: 36px 32px;
-      box-shadow: var(--shadow-md);
-      text-align: center;
-    }
-    .auth-input {
-      width: 100%;
-      background: var(--bg-card);
-      border: 1px solid var(--border-subtle);
-      color: var(--text-main);
-      padding: 12px 16px;
-      border-radius: var(--radius-sm);
-      margin-bottom: 14px;
-      font-size: 14px;
-    }
-    .auth-input:focus {
-      outline: none;
-      border-color: var(--accent-cyan);
-    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #070d19; color: #e2e8f0; }
+    .card { width: 100%; max-width: 400px; background: #0f172a; border: 1px solid #1e293b; border-radius: 16px; padding: 32px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.5); }
+    .icon { width: 48px; height: 48px; margin: 0 auto 16px; border-radius: 12px; background: linear-gradient(135deg, #06b6d4, #2563eb); display: flex; align-items: center; justify-content: center; font-size: 24px; }
+    h1 { margin: 0 0 6px; font-size: 22px; color: #fff; }
+    p.sub { margin: 0 0 20px; font-size: 13px; color: #94a3b8; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 18px; background: #0b1220; padding: 4px; border-radius: 10px; }
+    .tab { flex: 1; padding: 8px; border: none; border-radius: 8px; background: transparent; color: #94a3b8; cursor: pointer; font-weight: 600; font-size: 13px; }
+    .tab.active { background: #1d4ed8; color: #fff; }
+    input, select { width: 100%; padding: 12px 14px; margin-bottom: 12px; border-radius: 10px; border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 14px; outline: none; }
+    input:focus, select:focus { border-color: #38bdf8; }
+    button.submit { width: 100%; padding: 12px; border: none; border-radius: 10px; background: linear-gradient(90deg, #0ea5e9, #2563eb); color: #fff; font-weight: 600; font-size: 15px; cursor: pointer; margin-top: 4px; }
+    button.submit:disabled { opacity: 0.6; cursor: not-allowed; }
+    .msg { min-height: 18px; font-size: 13px; margin: 10px 0 0; color: #f87171; }
+    .msg.ok { color: #4ade80; }
+    .foot { margin-top: 20px; font-size: 12px; color: #64748b; }
+    .hidden { display: none; }
   </style>
 </head>
 <body>
+  <div class="card">
+    <div class="icon">🛡️</div>
+    <h1>Guardian Candidate Portal</h1>
+    <p class="sub">Sign in or register with your Student, Faculty, or Employee ID</p>
 
-<div class="auth-card">
-  <div style="width: 48px; height: 48px; background: linear-gradient(135deg, var(--accent-cyan), var(--accent-blue)); border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: center; margin: 0 auto 16px; color: #080c16;">
-    <svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+    <div class="tabs">
+      <button type="button" class="tab active" id="tabSignIn" onclick="switchMode('signin')">Sign In</button>
+      <button type="button" class="tab" id="tabSignUp" onclick="switchMode('signup')">New User</button>
+    </div>
+
+    <form id="authForm">
+      <input type="text" id="userId" placeholder="User ID (e.g. 001)" required />
+      <input type="text" id="fullName" class="hidden" placeholder="Full Name" />
+      <select id="userRole" class="hidden">
+        <option value="Faculty">Faculty / Admin</option>
+        <option value="Employee">Employee</option>
+        <option value="Student">Student</option>
+      </select>
+      <input type="password" id="password" placeholder="Password" required />
+      <button type="submit" class="submit" id="submitBtn">Authenticate &amp; Start Session</button>
+      <div class="msg" id="msg"></div>
+    </form>
+
+    <div class="foot">Protected by AI Exam &amp; Office Guardian System</div>
   </div>
 
-  <h2 style="font-size: 20px; font-weight: 800; color: var(--text-main); margin-bottom: 6px;">Guardian Candidate Portal</h2>
-  <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 24px;">Sign in with your assigned Student, Faculty, or Employee ID</p>
-
-  <form id="loginForm" onsubmit="event.preventDefault(); handleLogin();">
-    <input type="text" id="sid" class="auth-input" placeholder="User ID (e.g. 001)" required autocomplete="username">
-    <input type="password" id="pwd" class="auth-input" placeholder="Password" required autocomplete="current-password">
-    <button type="submit" class="btn btn-primary" style="width: 100%; height: 44px; justify-content: center; font-size: 14px; margin-top: 6px;">
-      Authenticate &amp; Start Session
-    </button>
-  </form>
-
-  <div id="loginError" style="display: none; color: var(--danger); font-size: 12px; margin-top: 14px; background: var(--danger-bg); padding: 8px; border-radius: var(--radius-sm);"></div>
-
-  <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border-subtle); font-size: 11px; color: var(--text-dim);">
-    Protected by AI Exam &amp; Office Guardian System
-  </div>
-</div>
-
-<script src="/static/js/api.js"></script>
-<script>
-  async function handleLogin() {
-    const errorBox = document.getElementById('loginError');
-    errorBox.style.display = 'none';
-
-    const userId = document.getElementById('sid').value.trim();
-    const password = document.getElementById('pwd').value;
-
-    try {
-      const res = await apiFetch('/api/login', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ user_id: userId, password: password })
-      });
-      const data = await res.json();
-      if (data.success) {
-        localStorage.setItem('current_student_id', data.user_id || userId);
-        localStorage.setItem('current_student_name', data.name || userId);
-        if (data.role === 'Student') {
-          window.location.href = '/session';
-        } else {
-          window.location.href = '/';
-        }
-      } else {
-        errorBox.textContent = data.message || 'Authentication failed.';
-        errorBox.style.display = 'block';
-      }
-    } catch (e) {
-      errorBox.textContent = 'Network communication error.';
-      errorBox.style.display = 'block';
+  <script>
+    let mode = "signin";
+    function switchMode(next) {
+      mode = next;
+      document.getElementById("tabSignIn").classList.toggle("active", mode === "signin");
+      document.getElementById("tabSignUp").classList.toggle("active", mode === "signup");
+      document.getElementById("fullName").classList.toggle("hidden", mode === "signin");
+      document.getElementById("userRole").classList.toggle("hidden", mode === "signin");
+      document.getElementById("fullName").required = mode === "signup";
+      document.getElementById("submitBtn").textContent = mode === "signin" ? "Authenticate & Start Session" : "Create Account & Start Session";
+      document.getElementById("msg").textContent = "";
     }
-  }
-</script>
 
+    document.getElementById("authForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("submitBtn");
+      const msg = document.getElementById("msg");
+      msg.className = "msg";
+      msg.textContent = "";
+      btn.disabled = true;
+
+      const endpoint = mode === "signin" ? "/api/login" : "/api/register";
+      const payload = {
+        user_id: document.getElementById("userId").value.trim(),
+        password: document.getElementById("password").value
+      };
+      if (mode === "signup") {
+        payload.name = document.getElementById("fullName").value.trim();
+        payload.role = document.getElementById("userRole").value;
+      }
+
+      try {
+        const res = await window.apiFetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          msg.textContent = data.message || data.error || "Authentication failed";
+          btn.disabled = false;
+          return;
+        }
+        if (data.token) localStorage.setItem("guardian_token", data.token);
+        msg.className = "msg ok";
+        msg.textContent = "Success! Redirecting...";
+        const role = String(data.role || "").toLowerCase();
+        window.location.href = data.redirect || (role === "student" ? "/session" : "/");
+      } catch (err) {
+        msg.textContent = "Server waking up or unreachable. Try again in 5s.";
+        btn.disabled = false;
+      }
+    });
+  </script>
 </body>
 </html>

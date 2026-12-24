@@ -165,6 +165,21 @@ def _valid_api_token():
     return hmac.compare_digest(supplied.encode("utf-8"), API_TOKEN.encode("utf-8")), "Invalid bearer token"
 
 
+
+def _auth_serializer():
+    from itsdangerous import URLSafeTimedSerializer
+    return URLSafeTimedSerializer(app.secret_key or os.getenv("SECRET_KEY", "guardian-prod-fixed-secret-key"))
+
+def _make_auth_token(user_id, name, role):
+    return _auth_serializer().dumps({"user_id": user_id, "name": name, "role": role}, salt="guardian-auth")
+
+def _load_auth_token(token):
+    from itsdangerous import BadSignature, SignatureExpired
+    try:
+        return _auth_serializer().loads(token, salt="guardian-auth", max_age=86400 * 7)
+    except (BadSignature, SignatureExpired, Exception):
+        return None
+
 @app.before_request
 def enforce_access_control():
     # Step 3: Allow CORS preflight (OPTIONS) and public /health checks without auth
@@ -172,7 +187,7 @@ def enforce_access_control():
         return None
 
     endpoint = request.endpoint
-    if endpoint in ("static", "health", "login_page", "login_api", "logout"):
+    if endpoint in ("static", "health", "login_page", "login_api", "register_api", "logout"):
         return None
 
     if endpoint in ("update_state", "add_violation", "record_device_scan", "get_monitor_session_config"):
@@ -182,6 +197,15 @@ def enforce_access_control():
         if not API_TOKEN:
             return jsonify({"ok": False, "error": reason}), 503
         return jsonify({"ok": False, "error": reason}), 401
+
+    if not session.get("role"):
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            payload = _load_auth_token(auth_header[7:].strip())
+            if payload and payload.get("role"):
+                session["user_id"] = payload.get("user_id")
+                session["name"] = payload.get("name")
+                session["role"] = payload.get("role")
 
     user_role = session.get("role")
     if endpoint == "session_page":
@@ -1746,6 +1770,7 @@ def login_api():
             session.permanent = True
             return jsonify({
                 "success": True,
+                "token": _make_auth_token(user["user_id"], user["name"], role),
                 "student_id": user["user_id"],
                 "name": user["name"],
                 "role": role
@@ -1926,6 +1951,52 @@ threading.Thread(target=_preload_vision_models, daemon=True).start()
 # ---------------------------------------------------------------------------
 # Application Initialization & Entry Point
 # ---------------------------------------------------------------------------
+
+@app.post("/api/register")
+def register_api():
+    data = request.get_json(silent=True) or {}
+    user_id = str(data.get("user_id") or "").strip()
+    name = str(data.get("name") or "").strip()
+    password = data.get("password") or ""
+    role_raw = str(data.get("role") or "student").strip().lower()
+    role_names = {"student": "Student", "faculty": "Faculty", "employee": "Employee"}
+    role = role_names.get(role_raw, "Student")
+
+    if not user_id or not name or not password:
+        return jsonify({"success": False, "message": "All fields are required"}), 400
+    if len(password) < 4:
+        return jsonify({"success": False, "message": "Password must be at least 4 characters"}), 400
+
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT id FROM users WHERE user_id = ?", (user_id,))
+            if cur.fetchone():
+                return jsonify({"success": False, "message": "User ID already exists"}), 409
+            pw_hash = generate_password_hash(password, method="pbkdf2:sha256")
+            cur.execute(
+                "INSERT INTO users (user_id, name, role, password) VALUES (?, ?, ?, ?)",
+                (user_id, name, role, pw_hash)
+            )
+            conn.commit()
+        session.clear()
+        session["user_id"] = user_id
+        session["name"] = name
+        session["role"] = role
+        session.permanent = True
+        token = _make_auth_token(user_id, name, role)
+        return jsonify({
+            "success": True,
+            "token": token,
+            "user_id": user_id,
+            "name": name,
+            "role": role,
+            "redirect": "/session" if role == "Student" else "/"
+        })
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Registration failed: {e}"}), 500
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     host = os.environ.get("HOST", "127.0.0.1")
