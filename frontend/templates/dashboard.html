@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <meta name="api-base-url" content="{{ api_base_url }}">
+    <meta name="api-base-url" content="https://ai-exam-office-guardian.onrender.com">
     <title>Proctor Dashboard</title>
     <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
     <style>
@@ -18,6 +18,7 @@
     <h1 style="text-align:center;">📡 AI Exam Guardian - Live Proctoring</h1>
     <div class="container" id="dashboard"></div>
 
+    <script src="/static/js/api.js"></script>
     <script>
         const SERVER_URL = document.querySelector('meta[name="api-base-url"]').content;
         const socket = io(SERVER_URL || undefined, { withCredentials: true });
@@ -80,6 +81,5 @@
             });
         }
     </script>
-    <script src="/static/js/api.js"></script>
 </body>
 </html>

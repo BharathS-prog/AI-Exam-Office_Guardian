@@ -1,0 +1,16 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchvision
+flask
+flask-socketio
+flask-cors
+sqlalchemy
+ultralytics
+opencv-python-headless
+numpy
+requests
+fpdf
+waitress
+gunicorn
+psutil
+werkzeug

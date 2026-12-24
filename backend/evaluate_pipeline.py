@@ -13,7 +13,7 @@ import numpy as np
 from ultralytics import YOLO
 
 BASE_DIR = Path(__file__).resolve().parent
-DETECTOR_PATH = str(BASE_DIR / "yolov8s.pt") if (BASE_DIR / "yolov8s.pt").is_file() else str(BASE_DIR / "yolov8n.pt")
+DETECTOR_PATH = str(BASE_DIR / "yolov8n.pt") if (BASE_DIR / "yolov8n.pt").is_file() else str(BASE_DIR / "yolov8n.pt")
 POSE_PATH = str(BASE_DIR / "yolov8n-pose.pt")
 CLASSIFIER_PATH = str(BASE_DIR / "guardian_classifier.pt")
 

@@ -36,7 +36,7 @@ import requests
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_SERVER_URL = os.environ.get("GUARDIAN_SERVER", "http://127.0.0.1:5000")
-DETECTOR_MODEL_PATH = str(BASE_DIR / "yolov8s.pt") if (BASE_DIR / "yolov8s.pt").is_file() else str(BASE_DIR / "yolov8n.pt")
+DETECTOR_MODEL_PATH = str(BASE_DIR / "yolov8n.pt") if (BASE_DIR / "yolov8n.pt").is_file() else str(BASE_DIR / "yolov8n.pt")
 POSE_MODEL_PATH = str(BASE_DIR / "yolov8n-pose.pt")
 CLASSIFIER_MODEL_PATH = str(BASE_DIR / "guardian_classifier.pt")
 DEFAULT_CAMERA_INDEX = int(os.environ.get("GUARDIAN_CAMERA", 0))

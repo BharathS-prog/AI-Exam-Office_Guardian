@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="api-base-url" content="{{ api_base_url }}">
+  <meta name="api-base-url" content="https://ai-exam-office-guardian.onrender.com">
   <title>AI Exam &amp; Office Guardian | Enterprise Monitoring Dashboard</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -117,7 +117,7 @@
       <div class="sidebar-footer">
         <div class="system-status-indicator">
           <div class="pulse-dot" id="statusPulseDot"></div>
-          <span>Core Engine: <strong style="color:var(--text-main);">YOLOv8s + Pose</strong></span>
+          <span>Core Engine: <strong style="color:var(--text-main);">YOLOv8n + Pose</strong></span>
         </div>
       </div>
     </aside>
@@ -196,7 +196,6 @@
         <!-- TAB 1: OVERVIEW PANE                                              -->
         <!-- ================================================================= -->
         <section class="tab-pane active" id="pane-overview">
-          <!-- Summary Cards Grid -->
           <div class="metrics-grid">
             <div class="metric-card">
               <div class="metric-header">
@@ -276,9 +275,7 @@
             </div>
           </div>
 
-          <!-- Monitor & People Status Split -->
           <div class="monitor-layout">
-            <!-- Live Radar / Feed Frame -->
             <div class="panel">
               <div class="panel-header">
                 <div class="panel-title">
@@ -325,7 +322,6 @@
               </div>
             </div>
 
-            <!-- Tracked People List -->
             <div class="panel">
               <div class="panel-header">
                 <div class="panel-title">
@@ -346,7 +342,6 @@
             </div>
           </div>
 
-          <!-- Recent Review Signals Table -->
           <div class="panel">
             <div class="panel-header">
               <div class="panel-title">
@@ -385,7 +380,6 @@
             </div>
           </div>
 
-          <!-- Ethical & Responsible Monitoring Notice -->
           <p style="font-size:12px; color:var(--text-dim); line-height:1.6; margin-top:16px;">
             <strong>Responsible Monitoring Disclaimer:</strong> Automated AI detections (such as candidate phone
             presence or posture changes) are candidate signals recorded for human review, not definitive proof of
@@ -435,8 +429,7 @@
                 <div
                   style="background:var(--bg-card); padding:16px; border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
                   <div style="font-size:12px; color:var(--text-muted); text-transform:uppercase;">Camera Link</div>
-                  <div style="font-size:18px; font-weight:700; color:var(--text-main); margin-top:4px;">Device Index #0
-                    (DirectShow)</div>
+                  <div style="font-size:18px; font-weight:700; color:var(--text-main); margin-top:4px;">Browser WebRTC</div>
                   <div style="font-size:12px; color:var(--text-dim); margin-top:4px;">Resolution: 640x480 &bull; Buffer
                     Size: 1 frame</div>
                 </div>
@@ -491,7 +484,6 @@
                   style="font-size:12px; color:var(--text-dim); margin-left:10px; font-weight:normal;"></span>
               </div>
 
-              <!-- Filters -->
               <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
                 <input type="text" id="searchEvents" placeholder="Search person, ID, or pattern..."
                   style="background:var(--bg-card); border:1px solid var(--border-subtle); color:#fff; padding:6px 12px; border-radius:var(--radius-sm); font-size:13px; width:220px;">
@@ -593,7 +585,6 @@
               </div>
             </div>
 
-            <!-- Create Session Form -->
             <div id="createSessionPanel"
               style="display:none; padding:20px 24px; background:rgba(0,0,0,0.22); border-bottom:1px solid var(--border-subtle);">
               <form id="createSessionForm" onsubmit="event.preventDefault(); submitCreateSession();"
@@ -699,7 +690,6 @@
               </div>
             </div>
 
-            <!-- Analytics Filters -->
             <div
               style="padding:14px 24px; background:rgba(0,0,0,0.18); border-bottom:1px solid var(--border-subtle); display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end;">
               <div>
@@ -736,7 +726,6 @@
             </div>
 
             <div class="panel-body">
-              <!-- Real SQLite KPI Row -->
               <div class="metrics-grid" style="margin-bottom:24px;">
                 <div class="metric-card">
                   <div class="metric-title" style="font-size:11px;">Total / Completed Sessions</div>
@@ -1045,11 +1034,11 @@
       try { await apiFetch('/api/logout', { method: 'POST' }); } finally {
         localStorage.removeItem('current_student_id');
         localStorage.removeItem('current_student_name');
-        window.location.href = apiUrl('/login');
+        window.location.href = '/login';
       }
     }
   </script>
-  <script src="{{ api_base_url }}/socket.io/socket.io.js"></script>
+  <script src="https://ai-exam-office-guardian.onrender.com/socket.io/socket.io.js"></script>
   <script src="/static/js/dashboard.js"></script>
 </body>
 

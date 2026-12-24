@@ -37,7 +37,7 @@ class VisionEngine:
 
         base_dir = Path(__file__).resolve().parent
         # Prefer lightweight nano weights on cloud instances to stay within 512MB RAM
-        detector_name = "yolov8n.pt" if (base_dir / "yolov8n.pt").is_file() else "yolov8s.pt"
+        detector_name = "yolov8n.pt" if (base_dir / "yolov8n.pt").is_file() else "yolov8n.pt"
         self.models_status = {
             "detector": {"name": detector_name, "loaded": False},
             "pose": {"name": "yolov8n-pose.pt", "loaded": False},

@@ -14,3 +14,6 @@ waitress
 gunicorn
 psutil
 werkzeug
+
+pyjwt
+passlib[bcrypt]

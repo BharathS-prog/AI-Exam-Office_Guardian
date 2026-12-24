@@ -715,11 +715,11 @@ def health():
 
     # Models status
     models_loaded = STARTUP_STAGES.get("models") == "LOADED"
-    det_path = BASE_DIR / "yolov8s.pt"
+    det_path = BASE_DIR / "yolov8n.pt"
     pose_path = BASE_DIR / "yolov8n-pose.pt"
     cls_path = BASE_DIR / "guardian_classifier.pt"
     models_info = {
-        "detector": {"name": "yolov8s.pt", "exists": det_path.is_file() or models_loaded, "loaded": models_loaded},
+        "detector": {"name": "yolov8n.pt", "exists": det_path.is_file() or models_loaded, "loaded": models_loaded},
         "pose": {"name": "yolov8n-pose.pt", "exists": pose_path.is_file() or models_loaded, "loaded": models_loaded},
         "classifier": {"name": "guardian_classifier.pt", "exists": cls_path.is_file() or models_loaded, "loaded": models_loaded},
     }
