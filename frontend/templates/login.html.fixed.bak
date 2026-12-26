@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Guardian Candidate Portal</title>
+  <script src="/static/js/api.js"></script>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #070d19; color: #e2e8f0; }
+    .card { width: 100%; max-width: 400px; background: #0f172a; border: 1px solid #1e293b; border-radius: 16px; padding: 32px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.5); }
+    .icon { width: 48px; height: 48px; margin: 0 auto 16px; border-radius: 12px; background: linear-gradient(135deg, #06b6d4, #2563eb); display: flex; align-items: center; justify-content: center; font-size: 24px; }
+    h1 { margin: 0 0 6px; font-size: 22px; color: #fff; }
+    p.sub { margin: 0 0 20px; font-size: 13px; color: #94a3b8; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 18px; background: #0b1220; padding: 4px; border-radius: 10px; }
+    .tab { flex: 1; padding: 8px; border: none; border-radius: 8px; background: transparent; color: #94a3b8; cursor: pointer; font-weight: 600; font-size: 13px; }
+    .tab.active { background: #1d4ed8; color: #fff; }
+    input, select { width: 100%; padding: 12px 14px; margin-bottom: 12px; border-radius: 10px; border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 14px; outline: none; }
+    input:focus, select:focus { border-color: #38bdf8; }
+    button.submit { width: 100%; padding: 12px; border: none; border-radius: 10px; background: linear-gradient(90deg, #0ea5e9, #2563eb); color: #fff; font-weight: 600; font-size: 15px; cursor: pointer; margin-top: 4px; }
+    button.submit:disabled { opacity: 0.6; cursor: not-allowed; }
+    .msg { min-height: 18px; font-size: 13px; margin: 10px 0 0; color: #f87171; }
+    .msg.ok { color: #4ade80; }
+    .foot { margin-top: 20px; font-size: 12px; color: #64748b; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🛡️</div>
+    <h1>Guardian Candidate Portal</h1>
+    <p class="sub">Sign in or register with your Student, Faculty, or Employee ID</p>
+
+    <div class="tabs">
+      <button type="button" class="tab active" id="tabSignIn" onclick="switchMode('signin')">Sign In</button>
+      <button type="button" class="tab" id="tabSignUp" onclick="switchMode('signup')">New User</button>
+    </div>
+
+    <form id="authForm">
+      <input type="text" id="userId" placeholder="User ID (e.g. 001)" required />
+      <input type="text" id="fullName" class="hidden" placeholder="Full Name" />
+      <select id="userRole" class="hidden">
+        <option value="Faculty">Faculty / Admin</option>
+        <option value="Employee">Employee</option>
+        <option value="Student">Student</option>
+      </select>
+      <input type="password" id="password" placeholder="Password" required />
+      <button type="submit" class="submit" id="submitBtn">Authenticate &amp; Start Session</button>
+      <div class="msg" id="msg"></div>
+    </form>
+
+    <div class="foot">Protected by AI Exam &amp; Office Guardian System</div>
+  </div>
+
+  <script>
+    let mode = "signin";
+    function switchMode(next) {
+      mode = next;
+      document.getElementById("tabSignIn").classList.toggle("active", mode === "signin");
+      document.getElementById("tabSignUp").classList.toggle("active", mode === "signup");
+      document.getElementById("fullName").classList.toggle("hidden", mode === "signin");
+      document.getElementById("userRole").classList.toggle("hidden", mode === "signin");
+      document.getElementById("fullName").required = mode === "signup";
+      document.getElementById("submitBtn").textContent = mode === "signin" ? "Authenticate & Start Session" : "Create Account & Start Session";
+      document.getElementById("msg").textContent = "";
+    }
+
+    document.getElementById("authForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("submitBtn");
+      const msg = document.getElementById("msg");
+      msg.className = "msg";
+      msg.textContent = "";
+      btn.disabled = true;
+
+      const endpoint = mode === "signin" ? "/api/login" : "/api/register";
+      const payload = {
+        user_id: document.getElementById("userId").value.trim(),
+        password: document.getElementById("password").value
+      };
+      if (mode === "signup") {
+        payload.name = document.getElementById("fullName").value.trim();
+        payload.role = document.getElementById("userRole").value;
+      }
+
+      try {
+        const res = await window.apiFetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          msg.textContent = data.message || data.error || "Authentication failed";
+          btn.disabled = false;
+          return;
+        }
+        if (data.token) localStorage.setItem("guardian_token", data.token);
+        msg.className = "msg ok";
+        msg.textContent = "Success! Redirecting...";
+        const role = String(data.role || "").toLowerCase();
+        window.location.href = data.redirect || (role === "student" ? "/session" : "/");
+      } catch (err) {
+        msg.textContent = "Server waking up or unreachable. Try again in 5s.";
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

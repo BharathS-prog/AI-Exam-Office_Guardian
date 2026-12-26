@@ -968,3 +968,126 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+
+/* === GUARDIAN FIT-TO-WINDOW & NAVBAR WRAP PATCH === */
+html, body {
+  max-width: 100vw !important;
+  overflow-x: hidden !important;
+}
+.app-shell, .layout, .main-content, .content-area, main {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  overflow-x: hidden !important;
+  box-sizing: border-box !important;
+}
+.topbar, .top-bar, .navbar, .header-bar, header {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 8px 10px !important;
+  height: auto !important;
+  min-height: 64px !important;
+  max-width: 100% !important;
+  padding: 10px 16px !important;
+  box-sizing: border-box !important;
+}
+.topbar-right, .topbar-actions, .nav-actions, .header-actions {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 8px !important;
+  max-width: 100% !important;
+}
+
+
+/* === GUARDIAN GLOBAL FIXED-VIEWPORT PATCH (ALL PAGES) === */
+*, *::before, *::after {
+  box-sizing: border-box !important;
+}
+
+html, body {
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: 100vh !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+}
+
+.app-shell, .layout, .dashboard-layout, .wrapper {
+  display: flex !important;
+  width: 100vw !important;
+  max-width: 100vw !important;
+  height: 100vh !important;
+  overflow: hidden !important;
+}
+
+.sidebar, aside, nav.sidebar {
+  flex-shrink: 0 !important;
+  height: 100vh !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+}
+
+.main-content, .content-area, main {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  height: 100vh !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+}
+
+.topbar, .top-bar, .navbar, .header-bar, header {
+  flex-shrink: 0 !important;
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px 10px !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  height: auto !important;
+  min-height: 60px !important;
+  padding: 10px 16px !important;
+  position: sticky !important;
+  top: 0 !important;
+  z-index: 50 !important;
+}
+
+.topbar-right, .topbar-actions, .nav-actions, .header-actions {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 8px !important;
+  max-width: 100% !important;
+}
+
+/* Scrollable inner page container */
+.page-content, .view-container, .tab-content, .section-content, .content-body {
+  flex: 1 1 auto !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+}
+
+/* Prevent tables, grids, and cards from pushing width */
+.grid, .cards-grid, .stats-grid, .panel, .card, section {
+  max-width: 100% !important;
+  min-width: 0 !important;
+}
+
+table {
+  width: 100% !important;
+  max-width: 100% !important;
+  table-layout: auto !important;
+}
+
+.table-wrapper, .table-container {
+  width: 100% !important;
+  max-width: 100% !important;
+  overflow-x: auto !important;
+}

@@ -20,7 +20,7 @@ function getInitialSession() {
 const App = {
   currentSession: getInitialSession(),
   activeTab: 'overview',
-  pollIntervalMs: 2500,
+  pollIntervalMs: 800,
   pollTimer: null,
   isPolling: false,
   serverOnline: false,
