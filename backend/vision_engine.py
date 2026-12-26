@@ -178,7 +178,7 @@ class VisionEngine:
                 skeleton_people = sorted(skeleton_people, key=sk_rank)
 
             # 2. Object Detection & Classifier Verification
-            det_res = self.det_model(frame_bgr, imgsz=fm.INFERENCE_SIZE, conf=0.25, classes=fm.TARGET_CLASSES, verbose=False)[0]
+            det_res = self.det_model(frame_bgr, imgsz=320, conf=0.25, classes=fm.TARGET_CLASSES, verbose=False)[0]
 
             if not skeleton_people and det_res.boxes is not None:
                 for d in det_res.boxes:

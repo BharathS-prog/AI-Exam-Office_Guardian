@@ -579,20 +579,20 @@ class GuardianMonitor:
             if eye_dist > 8:
                 min_eye_x = min(r_eye[0], l_eye[0])
                 rel_pos = (nose[0] - min_eye_x) / eye_dist
-                if rel_pos < 0.22:
+                if rel_pos < 0.34:
                     gaze_state = "LOOKING_RIGHT"
-                elif rel_pos > 0.78:
+                elif rel_pos > 0.66:
                     gaze_state = "LOOKING_LEFT"
                 else:
                     gaze_state = "FACING_SCREEN"
                     
             # Check downward pitch (reading desk / lap)
             eye_avg_y = (l_eye[1] + r_eye[1]) / 2
-            if nose[1] - eye_avg_y > eye_dist * 0.95:
+            if nose[1] - eye_avg_y > eye_dist * 0.75:
                 gaze_state = "LOOKING_DOWN"
-        elif l_ear[2] > 0.4 and l_eye[2] > 0.4:
+        elif l_ear[2] > 0.30 and l_eye[2] > 0.30:
             gaze_state = "LOOKING_LEFT"
-        elif r_ear[2] > 0.4 and r_eye[2] > 0.4:
+        elif r_ear[2] > 0.30 and r_eye[2] > 0.30:
             gaze_state = "LOOKING_RIGHT"
         elif nose[2] < 0.2 and l_eye[2] < 0.2 and r_eye[2] < 0.2:
             gaze_state = "FACE_OCCLUDED"

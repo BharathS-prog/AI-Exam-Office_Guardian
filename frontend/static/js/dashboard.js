@@ -694,6 +694,9 @@ async function _captureAndSendFrame() {
       const det = await res.json();
       if (det.ok) {
         _drawDetectionsOverlay(det);
+        if (typeof pollDashboard === 'function' && !App.isPolling) {
+          pollDashboard();
+        }
         if (Array.isArray(det.events_triggered) && det.events_triggered.length > 0) {
           det.events_triggered.forEach(ev => {
             showToast(`${ev.violation_type} (${ev.user_id})`, 'danger', 'Review Signal Recorded');

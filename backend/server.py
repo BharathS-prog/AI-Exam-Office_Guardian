@@ -2049,3 +2049,10 @@ if __name__ == "__main__":
                 app.run(host=host, port=port, debug=False, threaded=True)
         else:
             app.run(host=host, port=port, debug=False, threaded=True)
+
+# Preload YOLO models in background thread on startup for instant first-frame tracking
+try:
+    import threading as _th
+    _th.Thread(target=vision_engine.ensure_loaded, daemon=True).start()
+except Exception:
+    pass
