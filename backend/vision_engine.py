@@ -53,6 +53,7 @@ class VisionEngine:
             try:
                 from ultralytics import YOLO
                 import torch
+                torch.set_num_threads(1)
                 import face_monitor as fm
 
                 self._fm = fm
@@ -144,7 +145,7 @@ class VisionEngine:
             skeleton_people = []
             if self.pose_model is not None:
                 if cnt % 2 == 1 or sid not in self._session_pose_cache:
-                    pose_res = self.pose_model(frame_bgr, imgsz=320, conf=0.25, verbose=False)[0]
+                    pose_res = self.pose_model(frame_bgr, imgsz=256, conf=0.25, verbose=False)[0]
                     if pose_res.boxes is not None and len(pose_res.boxes) > 0:
                         for b, kp in zip(pose_res.boxes, pose_res.keypoints):
                             coords = [int(v) for v in b.xyxy[0].tolist()]
@@ -178,7 +179,7 @@ class VisionEngine:
                 skeleton_people = sorted(skeleton_people, key=sk_rank)
 
             # 2. Object Detection & Classifier Verification
-            det_res = self.det_model(frame_bgr, imgsz=320, conf=0.25, classes=fm.TARGET_CLASSES, verbose=False)[0]
+            det_res = self.det_model(frame_bgr, imgsz=256, conf=0.25, classes=fm.TARGET_CLASSES, verbose=False)[0]
 
             if not skeleton_people and det_res.boxes is not None:
                 for d in det_res.boxes:

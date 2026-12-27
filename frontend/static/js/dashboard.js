@@ -680,7 +680,7 @@ async function _captureAndSendFrame() {
 
   const ctx = BrowserCam.captureCanvas.getContext('2d');
   ctx.drawImage(video, 0, 0, cw, ch);
-  const b64Jpeg = BrowserCam.captureCanvas.toDataURL('image/jpeg', 0.72);
+  const b64Jpeg = BrowserCam.captureCanvas.toDataURL('image/jpeg', 0.55);
   const sid = App.currentSession === 'ALL' ? 'DEMO_SESSION' : App.currentSession;
 
   BrowserCam.inFlight = true;
