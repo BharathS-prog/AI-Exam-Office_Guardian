@@ -92,6 +92,8 @@ function findActiveVideoAndCanvas() {
 }
 
 function updateLiveUI(people) {
+  const peopleCountEl = document.getElementById("peopleCount") || document.getElementById("statPeople") || document.getElementById("peopleVisible");
+  if (peopleCountEl) peopleCountEl.textContent = String(people.length);
   const nowStr = new Date().toTimeString().split(" ")[0];
   document.querySelectorAll("*").forEach((el) => {
     if (el.children.length === 0 && el.textContent && el.textContent.includes("Last heartbeat:")) {
@@ -182,9 +184,16 @@ async function edgeLoop() {
   requestAnimationFrame(edgeLoop);
 }
 
-// Auto-start Edge AI as soon as webcam stream becomes active
-window.addEventListener("DOMContentLoaded", () => {
-  initMediaPipe().catch((e) => console.warn("[EdgeAI] init error:", e));
+// Start immediately (ES modules run after DOMContentLoaded)
+function bootEdgeAI() {
+  console.log("[EdgeAI] Booting 30 FPS MediaPipe...");
+  initMediaPipe().catch((e) => console.error("[EdgeAI] init error:", e));
   edgeRunning = true;
   requestAnimationFrame(edgeLoop);
-});
+}
+
+if (document.readyState === "loading") {
+  window.addEventListener("DOMContentLoaded", bootEdgeAI);
+} else {
+  bootEdgeAI();
+}
