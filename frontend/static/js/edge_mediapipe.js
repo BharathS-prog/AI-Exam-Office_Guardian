@@ -92,39 +92,73 @@ function findActiveVideoAndCanvas() {
 }
 
 function updateLiveUI(people) {
-  const peopleCountEl = document.getElementById("peopleCount") || document.getElementById("statPeople") || document.getElementById("peopleVisible");
-  if (peopleCountEl) peopleCountEl.textContent = String(people.length);
   const nowStr = new Date().toTimeString().split(" ")[0];
+
+  // 1. Update Last heartbeat
   document.querySelectorAll("*").forEach((el) => {
     if (el.children.length === 0 && el.textContent && el.textContent.includes("Last heartbeat:")) {
       el.textContent = `Last heartbeat: ${nowStr} (${currentFps} FPS Edge)`;
     }
   });
 
-  // Update Tracked Candidates container if present
-  const listEl =
-    document.getElementById("trackedCandidatesList") ||
-    document.getElementById("candidateList") ||
-    document.getElementById("peopleList");
-  if (listEl) {
-    if (people.length === 0) {
-      listEl.innerHTML = `<div style="color:#94a3b8;padding:12px;">No persons currently in frame</div>`;
-    } else {
-      listEl.innerHTML = people
-        .map(
-          (p, i) => `
-        <div style="padding:10px 12px;margin-bottom:8px;border-radius:10px;background:#0f172a;border:1px solid ${p.color};display:flex;justify-content:space-between;align-items:center;">
-          <div>
-            <div style="font-weight:700;color:#fff;">Person_${i + 1}</div>
-            <div style="font-size:12px;color:#94a3b8;">Edge AI • Instant</div>
-          </div>
-          <div style="text-align:right;">
-            <div style="font-size:12px;font-weight:700;color:${p.color};">${p.state}</div>
-            <div style="font-size:11px;color:#cbd5e1;">Risk: ${p.risk}/100</div>
-          </div>
-        </div>`
-        )
-        .join("");
+  // 2. Helper to update stat card numbers by card title
+  function setCardStat(titleText, newValue) {
+    const cards = Array.from(document.querySelectorAll(".card, .stat-card, .metric-card, section, div"));
+    for (const card of cards) {
+      if (card.textContent && card.textContent.includes(titleText) && card.children.length <= 5) {
+        const numEl = Array.from(card.querySelectorAll("*")).find(
+          (c) => c.children.length === 0 && /^\d+$/.test((c.textContent || "").trim())
+        );
+        if (numEl) {
+          numEl.textContent = String(newValue);
+          return;
+        }
+      }
+    }
+  }
+
+  setCardStat("PEOPLE VISIBLE", people.length);
+  setCardStat("ACTIVE SESSIONS", 1);
+
+  // 3. Update Tracked Candidates panel directly
+  const allHeaders = Array.from(document.querySelectorAll("h2, h3, h4, div, span"));
+  const tcHeader = allHeaders.find(
+    (el) => el.children.length <= 2 && (el.textContent || "").trim() === "Tracked Candidates"
+  );
+  if (tcHeader) {
+    const panel = tcHeader.closest(".card, .panel, section, div[class*='card'], div[class*='panel']") || tcHeader.parentElement?.parentElement;
+    if (panel) {
+      let box = panel.querySelector("#edgeTrackedBox");
+      if (!box) {
+        // Hide placeholder text nodes/divs inside panel except header
+        Array.from(panel.children).forEach((ch) => {
+          if (!ch.contains(tcHeader) && ch !== tcHeader) ch.style.display = "none";
+        });
+        box = document.createElement("div");
+        box.id = "edgeTrackedBox";
+        box.style.marginTop = "12px";
+        panel.appendChild(box);
+      }
+
+      if (people.length === 0) {
+        box.innerHTML = `<div style="color:#94a3b8;padding:16px;text-align:center;">No persons currently in frame</div>`;
+      } else {
+        box.innerHTML = people
+          .map(
+            (p, i) => `
+          <div style="padding:12px 14px;margin-bottom:10px;border-radius:10px;background:#0b1220;border:1px solid ${p.color};display:flex;justify-content:space-between;align-items:center;">
+            <div>
+              <div style="font-weight:700;color:#fff;font-size:15px;">Person_${i + 1}</div>
+              <div style="font-size:12px;color:#94a3b8;">Edge AI • ${currentFps} FPS</div>
+            </div>
+            <div style="text-align:right;">
+              <div style="font-size:12px;font-weight:700;color:${p.color};">${p.state}</div>
+              <div style="font-size:12px;color:#cbd5e1;">Risk: ${p.risk}/100</div>
+            </div>
+          </div>`
+          )
+          .join("");
+      }
     }
   }
 }
@@ -173,7 +207,7 @@ async function edgeLoop() {
 
       frameCount++;
       const now = performance.now();
-      if (now - lastFpsTime >= 1000) {
+      if (now - lastFpsTime >= 300) {
         currentFps = Math.round((frameCount * 1000) / (now - lastFpsTime));
         frameCount = 0;
         lastFpsTime = now;
