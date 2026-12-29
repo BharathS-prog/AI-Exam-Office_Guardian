@@ -50,3 +50,5 @@ backend/dist/
 yolov8s.pt
 yolov8n-cls.pt
 yolov8n-pose.pt
+
+*.bak
