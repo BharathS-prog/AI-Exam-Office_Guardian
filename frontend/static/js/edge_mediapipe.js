@@ -3,8 +3,8 @@ import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@m
 let faceLandmarker = null;
 let edgeRunning = false;
 let lastVideoTime = -1;
-let frameCount = 0;
-let lastFpsTime = performance.now();
+const frameTimes = [];
+let lastUiUpdate = 0;
 let currentFps = 0;
 
 async function initMediaPipe() {
@@ -101,64 +101,77 @@ function updateLiveUI(people) {
     }
   });
 
-  // 2. Helper to update stat card numbers by card title
-  function setCardStat(titleText, newValue) {
-    const cards = Array.from(document.querySelectorAll(".card, .stat-card, .metric-card, section, div"));
-    for (const card of cards) {
-      if (card.textContent && card.textContent.includes(titleText) && card.children.length <= 5) {
-        const numEl = Array.from(card.querySelectorAll("*")).find(
-          (c) => c.children.length === 0 && /^\d+$/.test((c.textContent || "").trim())
-        );
-        if (numEl) {
-          numEl.textContent = String(newValue);
-          return;
-        }
+  // 2. Update PEOPLE VISIBLE & ACTIVE SESSIONS reliably by finding exact label node
+  function setMetricByLabel(labelText, val) {
+    const labelEl = Array.from(document.querySelectorAll("*")).find(
+      (el) => el.children.length === 0 && (el.textContent || "").trim().toUpperCase() === labelText
+    );
+    if (!labelEl) return;
+    let card = labelEl.parentElement;
+    for (let i = 0; i < 4 && card; i++) {
+      const numEl = Array.from(card.querySelectorAll("*")).find(
+        (c) => c.children.length === 0 && /^\d+$/.test((c.textContent || "").trim())
+      );
+      if (numEl) {
+        numEl.textContent = String(val);
+        return;
       }
+      card = card.parentElement;
     }
   }
 
-  setCardStat("PEOPLE VISIBLE", people.length);
-  setCardStat("ACTIVE SESSIONS", 1);
+  setMetricByLabel("PEOPLE VISIBLE", people.length);
+  setMetricByLabel("ACTIVE SESSIONS", 1);
 
-  // 3. Update Tracked Candidates panel directly
-  const allHeaders = Array.from(document.querySelectorAll("h2, h3, h4, div, span"));
-  const tcHeader = allHeaders.find(
-    (el) => el.children.length <= 2 && (el.textContent || "").trim() === "Tracked Candidates"
-  );
-  if (tcHeader) {
-    const panel = tcHeader.closest(".card, .panel, section, div[class*='card'], div[class*='panel']") || tcHeader.parentElement?.parentElement;
+  // 3. Hide old "No persons currently tracked" placeholder whenever Edge AI is active
+  document.querySelectorAll("*").forEach((el) => {
+    if (
+      el.children.length === 0 &&
+      el.textContent &&
+      (el.textContent.includes("No persons currently tracked") ||
+        el.textContent.includes("Launch python face_monitor.py"))
+    ) {
+      if (el.parentElement) el.parentElement.style.display = people.length > 0 ? "none" : "";
+      el.style.display = people.length > 0 ? "none" : "";
+    }
+  });
+
+  // 4. Update Tracked Candidates card
+  let box = document.getElementById("edgeTrackedBox");
+  if (!box) {
+    const tcHeader = Array.from(document.querySelectorAll("h2, h3, h4, div, span")).find(
+      (el) => el.children.length <= 2 && (el.textContent || "").trim() === "Tracked Candidates"
+    );
+    const panel = tcHeader
+      ? tcHeader.closest(".card, .panel, section, div[class*='card'], div[class*='panel']") || tcHeader.parentElement?.parentElement
+      : null;
     if (panel) {
-      let box = panel.querySelector("#edgeTrackedBox");
-      if (!box) {
-        // Hide placeholder text nodes/divs inside panel except header
-        Array.from(panel.children).forEach((ch) => {
-          if (!ch.contains(tcHeader) && ch !== tcHeader) ch.style.display = "none";
-        });
-        box = document.createElement("div");
-        box.id = "edgeTrackedBox";
-        box.style.marginTop = "12px";
-        panel.appendChild(box);
-      }
+      box = document.createElement("div");
+      box.id = "edgeTrackedBox";
+      box.style.marginTop = "12px";
+      panel.appendChild(box);
+    }
+  }
 
-      if (people.length === 0) {
-        box.innerHTML = `<div style="color:#94a3b8;padding:16px;text-align:center;">No persons currently in frame</div>`;
-      } else {
-        box.innerHTML = people
-          .map(
-            (p, i) => `
-          <div style="padding:12px 14px;margin-bottom:10px;border-radius:10px;background:#0b1220;border:1px solid ${p.color};display:flex;justify-content:space-between;align-items:center;">
-            <div>
-              <div style="font-weight:700;color:#fff;font-size:15px;">Person_${i + 1}</div>
-              <div style="font-size:12px;color:#94a3b8;">Edge AI • ${currentFps} FPS</div>
-            </div>
-            <div style="text-align:right;">
-              <div style="font-size:12px;font-weight:700;color:${p.color};">${p.state}</div>
-              <div style="font-size:12px;color:#cbd5e1;">Risk: ${p.risk}/100</div>
-            </div>
-          </div>`
-          )
-          .join("");
-      }
+  if (box) {
+    if (people.length === 0) {
+      box.innerHTML = `<div style="color:#94a3b8;padding:16px;text-align:center;">No persons currently in frame</div>`;
+    } else {
+      box.innerHTML = people
+        .map(
+          (p, i) => `
+        <div style="padding:12px 14px;margin-bottom:10px;border-radius:10px;background:#0b1220;border:1px solid ${p.color};display:flex;justify-content:space-between;align-items:center;">
+          <div>
+            <div style="font-weight:700;color:#fff;font-size:15px;">Person_${i + 1}</div>
+            <div style="font-size:12px;color:#94a3b8;">Edge AI • ${currentFps} FPS</div>
+          </div>
+          <div style="text-align:right;">
+            <div style="font-size:12px;font-weight:700;color:${p.color};">${p.state}</div>
+            <div style="font-size:12px;color:#cbd5e1;">Risk: ${p.risk}/100</div>
+          </div>
+        </div>`
+        )
+        .join("");
     }
   }
 }
@@ -205,12 +218,14 @@ async function edgeLoop() {
         ctx.fillText(label, box.x + 6, Math.max(15, box.y - 8));
       });
 
-      frameCount++;
       const now = performance.now();
-      if (now - lastFpsTime >= 300) {
-        currentFps = Math.round((frameCount * 1000) / (now - lastFpsTime));
-        frameCount = 0;
-        lastFpsTime = now;
+      frameTimes.push(now);
+      while (frameTimes.length > 0 && now - frameTimes[0] > 1000) {
+        frameTimes.shift();
+      }
+      currentFps = frameTimes.length;
+      if (now - lastUiUpdate >= 200) {
+        lastUiUpdate = now;
         updateLiveUI(people);
       }
     }
